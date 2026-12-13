@@ -3,30 +3,23 @@ using System.Text.RegularExpressions;
 namespace OpsPilotAI.Features.Query.Services;
 
 /// <summary>
-/// Validates that generated SQL is a safe, read-only SELECT query.
+/// Validates that SQL is a single, read-only SELECT/WITH query.
 ///
-/// Key improvements:
-///   - FrozenSet for O(1) lookups on the forbidden keyword list (was a mutable List&lt;string&gt;)
-///   - [GeneratedRegex] pre-compiles patterns at build time (.NET 7+ source generator)
-///   - Registered as Singleton: stateless, zero allocation per request for the keyword set
-///   - EnsureLimit replaces EnsureLimitClause (shorter, consistent naming)
+/// The AI engine applies the same rules before returning SQL; this is the gateway's own
+/// check so the backend never trusts an upstream service blindly. The keyword list mirrors
+/// opspilot-ai-engine's sql_safety.py — keep them in sync. Execution additionally runs in a
+/// READ ONLY transaction (see QueryExecutionService).
 /// </summary>
 public sealed partial class SqlValidatorService : ISqlValidatorService
 {
-    private static readonly System.Collections.Frozen.FrozenSet<string> ForbiddenKeywords =
-        System.Collections.Frozen.FrozenSet.ToFrozenSet(
-        [
-            "DROP", "DELETE", "UPDATE", "INSERT", "ALTER", "TRUNCATE",
-            "EXEC", "EXECUTE", "PRAGMA", "VACUUM", "ANALYZE",
-            "REINDEX", "GRANT", "REVOKE", "CREATE", "MERGE"
-        ],
-        StringComparer.OrdinalIgnoreCase);
-
-    [GeneratedRegex(@"\bLIMIT\b", RegexOptions.IgnoreCase | RegexOptions.Compiled)]
+    [GeneratedRegex(@"\bLIMIT\b", RegexOptions.IgnoreCase)]
     private static partial Regex LimitRegex();
 
-    [GeneratedRegex(@"\b(?:DROP|DELETE|UPDATE|INSERT|ALTER|TRUNCATE|EXEC(?:UTE)?|PRAGMA|VACUUM|ANALYZE|REINDEX|GRANT|REVOKE|CREATE|MERGE)\b",
-        RegexOptions.IgnoreCase | RegexOptions.Compiled)]
+    [GeneratedRegex(
+        @"\b(INSERT|INTO|UPDATE|DELETE|MERGE|UPSERT|DROP|ALTER|TRUNCATE|CREATE|GRANT|REVOKE|" +
+        @"COPY|VACUUM|ANALYZE|REINDEX|CLUSTER|LOCK|CALL|DO|EXEC|EXECUTE|PREPARE|" +
+        @"LISTEN|NOTIFY|SET|RESET|SECURITY|REFRESH|PRAGMA)\b",
+        RegexOptions.IgnoreCase)]
     private static partial Regex ForbiddenRegex();
 
     public (bool IsValid, string Message) Validate(string sql)
@@ -34,22 +27,25 @@ public sealed partial class SqlValidatorService : ISqlValidatorService
         if (string.IsNullOrWhiteSpace(sql))
             return (false, "SQL query is empty.");
 
-        sql = sql.Trim();
+        var query = sql.Trim().TrimEnd(';').Trim();
 
-        if (!sql.StartsWith("SELECT", StringComparison.OrdinalIgnoreCase))
+        if (query.Contains(';'))
+            return (false, "Only a single SQL statement is permitted.");
+
+        if (ForbiddenRegex().Match(query) is { Success: true } match)
+            return (false, $"Query contains a forbidden keyword: {match.Value.ToUpperInvariant()}.");
+
+        if (!query.StartsWith("SELECT", StringComparison.OrdinalIgnoreCase) &&
+            !query.StartsWith("WITH", StringComparison.OrdinalIgnoreCase))
             return (false, "Only SELECT queries are permitted.");
-
-        if (ForbiddenRegex().IsMatch(sql))
-            return (false, "Query contains a forbidden keyword.");
 
         return (true, "Valid");
     }
 
     public string EnsureLimit(string sql, int limit = 100)
     {
-        if (LimitRegex().IsMatch(sql))
-            return sql;
+        var query = sql.Trim().TrimEnd(';').TrimEnd();
 
-        return $"{sql.TrimEnd(';', ' ')} LIMIT {limit};";
+        return LimitRegex().IsMatch(query) ? $"{query};" : $"{query} LIMIT {limit};";
     }
 }

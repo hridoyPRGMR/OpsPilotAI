@@ -1,31 +1,22 @@
 using OpsPilotAI.Common.Exceptions;
 using OpsPilotAI.Features.Query.Models;
-using OpsPilotAI.Infrastructure.AI;
+using OpsPilotAI.Infrastructure.AiEngine;
 
 namespace OpsPilotAI.Features.Query.Services;
 
 /// <summary>
-/// Orchestrates the complete text-to-SQL pipeline:
-///   1. Retrieve relevant schema via vector similarity
-///   2. Build LLM prompt with schema context
-///   3. Generate SQL via LLM
-///   4. Validate SQL safety
-///   5. Execute against PostgreSQL
+/// Orchestrates the text-to-SQL request across the two services:
+///   1. AI engine (Python): schema retrieval + prompt + LLM generation → SQL or a clarification
+///   2. Gateway (.NET):     independent SQL validation + LIMIT enforcement
+///   3. Gateway (.NET):     read-only execution against PostgreSQL
 ///
-/// Key improvements over the original:
-///   - CancellationToken propagated to every stage
-///   - Throws PipelineException on stage failures instead of returning Success=false objects
-///     mid-method and continuing (partial results were confusing)
-///   - Removed wrong STEP comments (original had STEP 5–9 with no steps 1–4)
-///   - Each stage is a clearly labelled log scope for easier tracing
-///   - No nested result classes — uses top-level records
+/// The intelligence layer never touches user data; the gateway never talks to an LLM.
 /// </summary>
 public sealed class QueryOrchestrationService(
-    IRetrieverService retriever,
-    IPromptBuilderService promptBuilder,
-    IAiCompletionService aiCompletion,
+    IAiEngineClient aiEngine,
     ISqlValidatorService sqlValidator,
     IQueryExecutionService execution,
+    IOptions<QueryExecutionOptions> executionOptions,
     ILogger<QueryOrchestrationService> logger) : IQueryOrchestrationService
 {
     public async Task<TextToSqlResult> ExecuteAsync(
@@ -34,42 +25,47 @@ public sealed class QueryOrchestrationService(
     {
         logger.LogInformation("Pipeline start — question: {Question}", question);
 
-        // Stage 1: Vector retrieval
-        var relevantSchema = await retriever.RetrieveRelevantSchemaAsync(question, topK: 5, cancellationToken);
+        // Stage 1: SQL generation (AI engine)
+        var generation = await aiEngine.GenerateSqlAsync(question, cancellationToken);
 
-        if (relevantSchema.Count == 0)
+        logger.LogInformation(
+            "AI engine responded — model {Model}, attempts {Attempts}, confidence {Confidence:F2}, tables [{Tables}]",
+            generation.Model, generation.Attempts, generation.ConfidenceScore,
+            string.Join(", ", generation.RelevantTables));
+
+        if (generation.ClarificationNeeded)
         {
-            logger.LogWarning("No relevant schema found for question: {Question}", question);
-            throw new PipelineException(PipelineStage.SchemaRetrieval,
-                "No relevant schema could be found. Ensure the vector database has been populated.");
+            logger.LogInformation("Clarification requested: {Clarification}", generation.ClarificationQuestion);
+            return new TextToSqlResult
+            {
+                Success               = false,
+                Message               = "The question needs clarification before SQL can be generated.",
+                RelevantTables        = generation.RelevantTables,
+                ConfidenceScore       = generation.ConfidenceScore,
+                ClarificationNeeded   = true,
+                ClarificationQuestion = generation.ClarificationQuestion
+            };
         }
 
-        var relevantTables = relevantSchema.Select(s => s.TableName).ToList();
-        logger.LogInformation("Schema retrieval complete — tables: [{Tables}]",
-            string.Join(", ", relevantTables));
-
-        // Stage 2: Prompt construction
-        var prompt = promptBuilder.BuildSqlGenerationPrompt(question, relevantSchema);
-
-        // Stage 3: SQL generation
-        var generatedSql = await aiCompletion.CompleteAsync(prompt, cancellationToken);
+        var generatedSql = generation.Sql;
+        if (string.IsNullOrWhiteSpace(generatedSql))
+            throw new PipelineException(PipelineStage.SqlGeneration, "The AI engine returned no SQL.");
 
         logger.LogInformation("SQL generated: {Sql}", generatedSql);
 
-        // Stage 4: Validation
+        // Stage 2: Validation (never trust the upstream service blindly)
         var (isValid, validationMessage) = sqlValidator.Validate(generatedSql);
 
         if (!isValid)
         {
-            logger.LogWarning("SQL validation failed: {Message} — SQL: {Sql}",
-                validationMessage, generatedSql);
+            logger.LogWarning("SQL validation failed: {Message} — SQL: {Sql}", validationMessage, generatedSql);
             throw new PipelineException(PipelineStage.SqlValidation,
                 $"Generated SQL failed safety validation: {validationMessage}");
         }
 
-        var safeSql = sqlValidator.EnsureLimit(generatedSql);
+        var safeSql = sqlValidator.EnsureLimit(generatedSql, executionOptions.Value.MaxRows);
 
-        // Stage 5: Execution
+        // Stage 3: Read-only execution
         var executionResult = await execution.ExecuteAsync(safeSql, cancellationToken);
 
         logger.LogInformation(
@@ -80,10 +76,11 @@ public sealed class QueryOrchestrationService(
         return new TextToSqlResult
         {
             Success         = true,
-            Message         = "Query executed successfully.",
-            RelevantTables  = relevantTables,
+            Message         = executionResult.Message,
+            RelevantTables  = generation.RelevantTables,
             GeneratedSql    = generatedSql,
             ValidatedSql    = safeSql,
+            ConfidenceScore = generation.ConfidenceScore,
             Rows            = executionResult.Rows,
             RowCount        = executionResult.RowCount,
             ExecutionTimeMs = executionResult.ExecutionTimeMs

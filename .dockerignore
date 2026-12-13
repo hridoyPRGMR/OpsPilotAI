@@ -1,0 +1,13 @@
+# Build output from the host (Windows paths in obj/ break `publish --no-restore`)
+**/bin/
+**/obj/
+logs/
+
+# Secrets and local config — never send to the build context
+.env
+**/*.user
+
+.git
+.vs
+.vscode
+*.md

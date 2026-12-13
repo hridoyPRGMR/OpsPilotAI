@@ -11,6 +11,9 @@ public sealed record TextToSqlResult
     public IReadOnlyList<string> RelevantTables { get; init; } = [];
     public string GeneratedSql { get; init; } = string.Empty;
     public string ValidatedSql { get; init; } = string.Empty;
+    public double ConfidenceScore { get; init; }
+    public bool ClarificationNeeded { get; init; }
+    public string? ClarificationQuestion { get; init; }
     public IReadOnlyList<object> Rows { get; init; } = [];
     public int RowCount { get; init; }
     public long ExecutionTimeMs { get; init; }

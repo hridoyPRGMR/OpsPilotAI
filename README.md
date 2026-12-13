@@ -2,7 +2,7 @@
 
 ## About This Project
 
-**OpsPilotAI** is a production-grade Text-to-SQL platform that converts natural language questions into executable SQL queries using AI. It uses a Retrieval-Augmented Generation (RAG) pipeline backed by PostgreSQL pgvector for semantic schema retrieval, and llama.cpp for local LLM inference — no cloud dependency required.
+**OpsPilotAI** is a production-grade Text-to-SQL platform that converts natural language questions into executable SQL queries using AI. It uses a Retrieval-Augmented Generation (RAG) pipeline backed by PostgreSQL pgvector for semantic schema retrieval, and a local LLM (llama.cpp or any OpenAI-compatible server) for inference. No cloud dependency is required.
 
 <img width="1130" height="700" alt="screenshot" src="https://github.com/user-attachments/assets/d087659e-0a65-4930-be7d-bdf50bc374da" />
 
@@ -10,21 +10,50 @@
 
 - Enable non-technical users to query databases using natural language
 - Provide intelligent, context-aware SQL generation using a local LLM
-- Ensure database safety through SQL validation before any execution
-- Serve as a production-ready reference architecture for text-to-SQL systems in .NET 10
+- Ensure database safety through SQL validation and read-only execution
+- Serve as a production-ready reference architecture for text-to-SQL systems in .NET 10 + Python
+
+---
+
+## Architecture
+
+OpsPilotAI is split into two services with a hard boundary between **trust** and **intelligence**:
+
+```
+             X-Api-Key                       X-Engine-Key (service secret)
+ Client ───────────────▶  OpsPilotAI (.NET 10)  ───────────────────────▶  opspilot-ai-engine (Python / FastAPI)
+                          ├─ Authentication (API keys)                    ├─ Schema introspection + relationship graph
+                          ├─ Rate limiting (per client)                   ├─ Embeddings + pgvector retrieval
+                          ├─ SQL validation (2nd line)                    ├─ Prompt building
+                          └─ READ ONLY execution ──┐                      └─ LLM generation + self-correction
+                                                   ▼                                 │
+                                              PostgreSQL ◀── information_schema + schema_embeddings ┘
+```
+
+| Concern | Owner | Why |
+|---------|-------|-----|
+| Authentication, rate limiting | .NET gateway | Single public entry point; the engine is internal-only |
+| Executing SQL against user data | .NET gateway | The component that talks to an LLM never touches user data |
+| Schema retrieval, prompts, LLM calls | Python engine | The AI/ML ecosystem lives in Python; it can evolve and scale independently |
+| SQL safety | Both | The engine rejects unsafe drafts (and asks the model to correct them); the gateway re-validates and executes inside a `READ ONLY` transaction |
+
+The engine lives in a sibling repository: **[`../opspilot-ai-engine`](../opspilot-ai-engine)**.
 
 ---
 
 ## Key Features
 
-- **Natural Language to SQL** — Converts questions into SQL using Qwen2.5-Coder via llama.cpp
-- **Schema Intelligence** — Extracts PostgreSQL schema (tables, columns, FKs) and builds AI-readable semantic documents enriched with business keywords and relationship graphs
-- **Vector-Based Retrieval** — Uses pgvector cosine similarity to find the most relevant tables for any question
-- **Safety-First Execution** — Blocks dangerous operations (DELETE, DROP, TRUNCATE, etc.) and enforces LIMIT clauses before any SQL runs
-- **Resilient HTTP** — Polly retry + circuit-breaker on all LLM/embedding calls
-- **Structured Logging** — Serilog with per-request correlation and file rolling
-- **Health Checks** — `/healthz` endpoint with PostgreSQL probe
-- **Containerised** — Multi-stage Dockerfile + Docker Compose for the full stack
+- **Natural Language to SQL**: Qwen2.5-Coder (or any OpenAI-compatible model) behind the AI engine, with structured JSON output
+- **Clarifying questions**: low-confidence or ambiguous questions return a clarification question instead of a guess
+- **Self-correcting generation**: unsafe or invalid drafts are fed back to the model with the reason, then retried
+- **Schema Intelligence**: tables, columns, FKs and inferred `*_id` relationships turned into AI-readable semantic documents
+- **Vector-Based Retrieval**: pgvector cosine similarity finds the most relevant tables for any question
+- **Defence-in-depth execution**: keyword/statement validation, enforced `LIMIT`, `READ ONLY` transaction, `statement_timeout`, hard row cap
+- **API-key authentication** and **per-client rate limiting** (stricter policy for LLM-backed endpoints)
+- **Resilient HTTP**: Polly retry, timeout and circuit breaker on the gateway → engine call
+- **Structured Logging**: Serilog with per-request correlation and file rolling
+- **Health Checks**: `/healthz` probes PostgreSQL and the AI engine (engine outage = `Degraded`)
+- **Containerised**: Docker Compose runs PostgreSQL, the AI engine and the gateway together
 
 ---
 
@@ -32,15 +61,15 @@
 
 | Component | Technology |
 |-----------|------------|
-| Framework | .NET 10 ASP.NET Core Web API |
+| Gateway | .NET 10 ASP.NET Core Web API |
+| AI engine | Python 3.12, FastAPI, OpenAI SDK, psycopg 3 ([opspilot-ai-engine](../opspilot-ai-engine)) |
 | Database | PostgreSQL 15 + pgvector extension (768 dimensions) |
-| Vector distance | Cosine similarity (`<=>`) |
-| LLM | Qwen2.5-Coder via llama.cpp |
+| LLM | Qwen2.5-Coder via llama.cpp (any OpenAI-compatible server) |
 | Embeddings | nomic-embed-text (768 dimensions) |
-| ORM | Dapper |
+| Data access (gateway) | Dapper + Npgsql |
 | Logging | Serilog |
 | Resilience | Polly v8 via `Microsoft.Extensions.Http.Resilience` |
-| Health checks | `AspNetCore.HealthChecks.NpgSql` |
+| Health checks | `AspNetCore.HealthChecks.NpgSql` + AI engine readiness probe |
 
 ---
 
@@ -53,53 +82,37 @@ OpsPilotAI/
 │       └── PipelineException.cs        # Domain failure type (surfaced as 422)
 │
 ├── Features/
-│   ├── Schema/                         # PostgreSQL schema extraction
-│   │   ├── Dtos/
-│   │   ├── Models/                     # ColumnSchema, TableSchema, RelationshipSchema
-│   │   └── Services/
-│   │       ├── ISchemaExtractorService / SchemaExtractorService
-│   │       ├── ISchemaBuilderService   / SchemaBuilderService
-│   │       └── IRelationshipGraphService / RelationshipGraphService
-│   │
-│   ├── VectorStore/                    # pgvector embedding storage & retrieval
-│   │   ├── Models/                     # EmbeddingModel, VectorSearchResult
-│   │   └── Services/
-│   │       └── IVectorStoreService     / VectorStoreService
-│   │
-│   └── Query/                          # Text-to-SQL pipeline
+│   └── Query/                          # Text-to-SQL request handling
 │       ├── Dtos/                       # QueryRequest, QueryResponse
-│       ├── Models/                     # TextToSqlResult, ExecutionResult
+│       ├── Models/                     # TextToSqlResult, ExecutionResult, QueryExecutionOptions
 │       └── Services/
-│           ├── IRetrieverService       / RetrieverService
-│           ├── IPromptBuilderService   / PromptBuilderService
-│           ├── ISqlValidatorService    / SqlValidatorService
-│           ├── IQueryExecutionService  / QueryExecutionService
-│           └── IQueryOrchestrationService / QueryOrchestrationService
+│           ├── IQueryOrchestrationService / QueryOrchestrationService  # engine → validate → execute
+│           ├── ISqlValidatorService    / SqlValidatorService           # read-only SQL guard
+│           └── IQueryExecutionService  / QueryExecutionService         # READ ONLY transaction
 │
 ├── Infrastructure/
-│   ├── AI/                             # LLM / embedding adapters
-│   │   ├── IAiCompletionService        / LlamaCompletionService
-│   │   └── IEmbeddingService           / LlamaEmbeddingService
-│   ├── Configuration/
-│   │   └── LlamaOptions.cs             # Strongly-typed config (IOptions<T>)
+│   ├── AiEngine/                       # Typed client for opspilot-ai-engine
+│   │   ├── IAiEngineClient / AiEngineClient
+│   │   ├── AiEngineContracts.cs        # Wire DTOs (camelCase JSON)
+│   │   ├── AiEngineOptions.cs          # BaseUrl, ApiKey, timeouts (validated on start)
+│   │   ├── AiEngineException.cs        # Upstream failure → 502/504
+│   │   └── AiEngineHealthCheck.cs
+│   ├── Security/
+│   │   ├── ApiKeyAuthenticationHandler.cs
+│   │   ├── ApiKeyAuthOptions.cs
+│   │   └── RateLimitingOptions.cs
 │   └── Middleware/
 │       └── GlobalExceptionHandlingMiddleware.cs
 │
 ├── Controllers/
 │   ├── QueryController.cs              # POST /api/query  (production)
-│   ├── SchemaController.cs             # GET  /schema/*   (inspection)
-│   └── DiagnosticsController.cs        # POST /diagnostics/* (pipeline debug)
-│
-├── OpsPilotAI.Tests/                   # xUnit unit tests
-│   └── Unit/
-│       ├── SqlValidatorServiceTests.cs
-│       ├── QueryOrchestrationServiceTests.cs
-│       └── PromptBuilderServiceTests.cs
+│   ├── SchemaController.cs             # GET  /schema/*   (proxied to the engine)
+│   └── DiagnosticsController.cs        # /diagnostics/*   (pipeline debug)
 │
 ├── sql/
-│   └── 01_init.sql                     # pgvector + schema_embeddings table
+│   └── 01_init.sql                     # Enables pgvector
 ├── Dockerfile                          # Multi-stage, non-root user
-├── docker-compose.yml                  # db + app containers
+├── docker-compose.yml                  # db + ai-engine + app
 ├── .env.example
 └── Program.cs
 ```
@@ -113,146 +126,136 @@ OpsPilotAI/
 | Requirement | Version |
 |-------------|---------|
 | .NET SDK | 10.0+ |
+| Python + [uv](https://docs.astral.sh/uv/) | 3.12+ (for running the engine outside Docker) |
 | Docker + Docker Compose | Latest |
-| llama.cpp HTTP server | Any compatible build |
+| LLM + embedding servers | Any OpenAI-compatible build (llama.cpp, Ollama, vLLM) |
 | Models | `qwen2.5-coder` (SQL), `nomic-embed-text` (embeddings) |
+
+Clone both repositories side by side:
+
+```
+parent/
+├── OpsPilotAI/
+└── opspilot-ai-engine/
+```
 
 ---
 
-### Option A — Docker Compose (recommended)
+### Option A: Docker Compose (recommended)
 
-Starts PostgreSQL **and** the application together.
+Starts PostgreSQL, the AI engine **and** the gateway. The engine is not published on a host port; only the gateway is reachable.
 
 ```bash
-# 1. Copy environment file
+# 1. Copy and edit the environment file
 cp .env.example .env
+#    Set OPSPILOT_API_KEY and ENGINE_API_KEY to long random values,
+#    and LLM_BASE_URL / EMBEDDING_BASE_URL to your model servers.
 
-# 2. Edit .env if you need different credentials or ports
-#    Also set LLAMA_SQL_BASE_URL / LLAMA_EMBEDDING_BASE_URL to your llama.cpp host
+# 2. Start everything
+docker compose up -d --build
 
-# 3. Start everything
-docker compose up -d
+# 3. Build the schema index (first run, and after schema changes)
+curl -X POST http://localhost:5010/diagnostics/populate-vector-db \
+     -H "X-Api-Key: <OPSPILOT_API_KEY>"
 
-# 4. Seed the vector database (first run only)
-curl -X POST http://localhost:5010/diagnostics/populate-vector-db
-
-# 5. Run a query
+# 4. Run a query
 curl -X POST http://localhost:5010/api/query \
      -H "Content-Type: application/json" \
+     -H "X-Api-Key: <OPSPILOT_API_KEY>" \
      -d '{"question": "How many films are in the Action category?"}'
 ```
 
 ---
 
-### Run Locally (development)
+### Option B: Run locally (development)
 
-#### Prerequisites
-- .NET 10 SDK installed
-- Docker (for running PostgreSQL) or a local PostgreSQL instance
-- A running llama.cpp HTTP server and required models (`qwen2.5-coder`, `nomic-embed-text`)
+1. Start the database:
+   ```bash
+   cp .env.example .env
+   docker compose up -d db
+   ```
 
-#### Quick start (DB via Docker, app locally)
-1. Copy and edit env:
-```bash
-cp .env.example .env
-# edit .env to set POSTGRES_* and LLAMA_* URLs if needed
-```
+2. Start the AI engine (see its README for all settings):
+   ```bash
+   cd ../opspilot-ai-engine
+   cp .env.example .env          # ENGINE_API_KEY must match AiEngine:ApiKey below
+   uv run opspilot-ai-engine     # http://127.0.0.1:8000
+   ```
 
-2. Start only the database:
-```bash
-docker compose up -d db
-```
+3. Start the gateway:
+   - macOS / Linux:
+     ```bash
+     ASPNETCORE_URLS=http://localhost:5010 dotnet run --project OpsPilotAI.csproj
+     ```
+   - PowerShell:
+     ```powershell
+     $env:ASPNETCORE_URLS='http://localhost:5010'; dotnet run --project OpsPilotAI.csproj
+     ```
 
-Note: the `docker-compose.yml` uses the `pgvector/pgvector:pg15` image so the `pgvector` extension is available in the container. If you run PostgreSQL manually instead of via Docker, install and enable the `pgvector` extension in your database before seeding or running queries:
+   `appsettings.Development.json` ships a dev API key (`dev-api-key-change-me-0001`) and a dev engine key (`dev-engine-key-change-me-0001`, matching the engine's `.env.example`).
 
-```bash
-# inside psql as a superuser (or via docker exec):
-CREATE EXTENSION IF NOT EXISTS vector;
-
-# or using docker-compose (substitute env values if needed):
-docker compose exec db psql -U $POSTGRES_USER -d $POSTGRES_DB -c "CREATE EXTENSION IF NOT EXISTS vector;"
-```
-
-3. Restore and run the API (development):
-- macOS / Linux:
-```bash
-ASPNETCORE_URLS=http://localhost:5010 dotnet run --project OpsPilotAI.csproj
-```
-- PowerShell:
-```powershell
-$env:ASPNETCORE_URLS='http://localhost:5010'; dotnet run --project OpsPilotAI.csproj
-```
-
-4. Ensure llama.cpp endpoints are reachable (match `.env` or `appsettings.Development.json`):
-- `LLAMA_SQL_BASE_URL` — completion server
-- `LLAMA_EMBEDDING_BASE_URL` — embedding server
-
-5. Seed vector DB (first run only):
-```bash
-curl -X POST http://localhost:5010/diagnostics/populate-vector-db
-```
-
-6. Test a query:
-```bash
-curl -X POST http://localhost:5010/api/query \
-  -H "Content-Type: application/json" \
-  -d '{"question":"How many films are in the Action category?"}'
-```
-
-#### Notes
-- If you prefer to run DB and app together, use `docker compose up --build`.
-- To replay the SQL init script, remove the volume: `docker compose down -v` then `docker compose up -d`.
-- Run tests:
-```bash
-cd OpsPilotAI.Tests
-dotnet test
-```
+4. Build the index and query. [OpsPilotAI.http](OpsPilotAI.http) has ready-made requests:
+   ```bash
+   curl -X POST http://localhost:5010/diagnostics/populate-vector-db -H "X-Api-Key: dev-api-key-change-me-0001"
+   curl -X POST http://localhost:5010/api/query \
+     -H "Content-Type: application/json" -H "X-Api-Key: dev-api-key-change-me-0001" \
+     -d '{"question":"How many films are in the Action category?"}'
+   ```
 
 ---
 
 ### Configuration
 
-All settings live in `appsettings.json` (defaults) and `appsettings.Development.json` (overrides).
+All settings live in `appsettings.json` (defaults) and `appsettings.Development.json` (overrides). Every section is validated at startup (`ValidateOnStart()`), so the app refuses to start on missing or invalid values.
 
 ```jsonc
 {
   "ConnectionStrings": {
+    // Used only for executing validated, read-only SQL. Prefer a role with SELECT-only grants.
     "DefaultConnection": "Host=localhost;Port=5433;Database=opspilotdb;Username=opspilot;Password=opspilot_pass"
   },
-  "Llama": {
-    "SqlBaseUrl": "http://127.0.0.1:8080",       // llama.cpp completion endpoint base URL
-    "EmbeddingBaseUrl": "http://127.0.0.1:8081",  // llama.cpp embedding endpoint base URL
-    "SqlModel": "qwen2.5-coder",
-    "EmbeddingModel": "nomic-embed-text",
-    "SqlTimeoutSeconds": 300,
-    "EmbeddingTimeoutSeconds": 120,
-    "CompletionTemperature": 0.3,
-    "CompletionTopP": 0.9,
-    "CompletionNumPredict": 200,
-    "CompletionStream": false
+  "AiEngine": {
+    "BaseUrl": "http://127.0.0.1:8000",   // opspilot-ai-engine
+    "ApiKey": "",                         // = engine's ENGINE_API_KEY (min 16 chars), required
+    "TimeoutSeconds": 600,                // per attempt; > LLM_TIMEOUT_SECONDS × LLM_MAX_ATTEMPTS
+    "MaxRetryAttempts": 1
+  },
+  "Authentication": {
+    // At least one client is required. In production use env vars, e.g.
+    // Authentication__ApiKeys__0__ClientId / Authentication__ApiKeys__0__Key
+    "ApiKeys": [ { "ClientId": "web-app", "Key": "<min 16 chars>" } ]
+  },
+  "RateLimiting": {
+    "ApiPermitLimit": 120, "ApiWindowSeconds": 60,   // inspection / diagnostics endpoints
+    "AiPermitLimit": 10,   "AiWindowSeconds": 60     // endpoints that trigger LLM inference
+  },
+  "QueryExecution": {
+    "StatementTimeoutSeconds": 30,
+    "MaxRows": 100
   }
 }
 ```
-
-> All `Llama.*` values are validated at startup with `ValidateOnStart()`. The app refuses to start if any required field is missing.
 
 ---
 
 ## API Endpoints
 
+Every endpoint except `/healthz` (and OpenAPI/Scalar in Development) requires an `X-Api-Key` header.
+Missing or invalid key → `401`. Rate limit exceeded → `429` with `Retry-After`.
+
 ### Production
 
-| Method | Route | Description |
-|--------|-------|-------------|
-| `POST` | `/api/query` | Run a natural language query end-to-end |
-| `GET` | `/healthz` | Health check (PostgreSQL probe) |
+| Method | Route | Rate limit | Description |
+|--------|-------|------------|-------------|
+| `POST` | `/api/query` | `ai` | Run a natural language query end-to-end |
+| `GET` | `/healthz` | none | Health check (PostgreSQL + AI engine) |
 
-**POST /api/query — request**
+**POST /api/query: request**
 ```json
 { "question": "How many films are in the Action category?" }
 ```
 
-**POST /api/query — response**
+**POST /api/query: response**
 ```json
 {
   "success": true,
@@ -260,17 +263,35 @@ All settings live in `appsettings.json` (defaults) and `appsettings.Development.
   "sql": "SELECT COUNT(*) FROM film f JOIN film_category fc ON f.film_id = fc.film_id JOIN category c ON fc.category_id = c.category_id WHERE c.name = 'Action' LIMIT 100;",
   "results": [{ "count": 64 }],
   "rowCount": 1,
-  "executionTimeMs": 42
+  "executionTimeMs": 42,
+  "error": null,
+  "clarificationNeeded": false,
+  "clarificationQuestion": null
+}
+```
+
+**When the question is ambiguous**, nothing is executed and the response asks the user for more detail:
+```json
+{
+  "success": false,
+  "question": "Show me sales",
+  "sql": "",
+  "results": [],
+  "rowCount": 0,
+  "executionTimeMs": 0,
+  "error": null,
+  "clarificationNeeded": true,
+  "clarificationQuestion": "Which time period and store should the sales cover?"
 }
 ```
 
 ---
 
-### Schema Inspection
+### Schema Inspection (served by the AI engine, proxied)
 
 | Method | Route | Description |
 |--------|-------|-------------|
-| `GET` | `/schema/tables` | List all public tables |
+| `GET` | `/schema/tables` | List all tables in the configured schema |
 | `GET` | `/schema/columns/{table}` | Columns for a specific table |
 | `GET` | `/schema/relationships` | All FK relationships |
 | `GET` | `/schema/full` | Full extracted schema |
@@ -281,44 +302,49 @@ All settings live in `appsettings.json` (defaults) and `appsettings.Development.
 
 ### Pipeline Diagnostics
 
-| Method | Route | Description |
-|--------|-------|-------------|
-| `POST` | `/diagnostics/populate-vector-db` | Embed all tables and store in pgvector |
-| `GET` | `/diagnostics/retrieve?query=&topK=` | Test vector retrieval for a query |
-| `POST` | `/diagnostics/prompt` | Preview the LLM prompt for a question |
-| `POST` | `/diagnostics/validate-sql` | Test SQL safety validation |
-| `POST` | `/diagnostics/execute` | Execute raw SQL (validated before running) |
+| Method | Route | Served by | Description |
+|--------|-------|-----------|-------------|
+| `POST` | `/diagnostics/populate-vector-db` | engine | Re-introspect the schema and rebuild the embedding index |
+| `GET` | `/diagnostics/retrieve?query=&topK=` | engine | Test vector retrieval for a query |
+| `POST` | `/diagnostics/prompt` | engine | Preview the LLM prompt for a question |
+| `POST` | `/diagnostics/generate-sql` | engine | Generate SQL without executing it |
+| `POST` | `/diagnostics/validate-sql` | gateway | Test SQL safety validation |
+| `POST` | `/diagnostics/execute` | gateway | Execute raw SQL (validated, read-only) |
 
 ---
 
 ## How It Works
 
 ```
-User Question
+User Question ──▶ [.NET] authenticate (X-Api-Key) ─▶ rate limit (per client)
     │
     ▼
-[1] Embed question            IEmbeddingService → LlamaEmbeddingService
-    │
+[1] Generate SQL              IAiEngineClient → POST /v1/sql/generate (Python)
+    │   ├─ embed question, pgvector top-K tables
+    │   ├─ build prompt with schema context + rules
+    │   ├─ LLM → structured JSON {sql_query, tables_used, confidence_score, clarification_*}
+    │   └─ reject unsafe / low-confidence / unknown-table drafts → retry with feedback
     ▼
-[2] Vector search             IVectorStoreService → pgvector cosine similarity
-    │  top-K most relevant tables
+    clarification needed? ──yes──▶ return clarificationQuestion (nothing executed)
+    │ no
     ▼
-[3] Build prompt              IPromptBuilderService
-    │  schema context + rules injected
+[2] Validate SQL              ISqlValidatorService (single statement, no write keywords)
+    │   + enforce LIMIT
     ▼
-[4] Generate SQL              IAiCompletionService → LlamaCompletionService
-    │  Qwen2.5-Coder via llama.cpp
-    ▼
-[5] Validate SQL              ISqlValidatorService
-    │  blocks DELETE/DROP/ALTER etc., enforces LIMIT
-    ▼
-[6] Execute                   IQueryExecutionService → Dapper → PostgreSQL
-    │
+[3] Execute                   IQueryExecutionService → READ ONLY transaction,
+    │                         statement_timeout, MaxRows cap → PostgreSQL
     ▼
 JSON response
 ```
 
-Each stage failure raises a `PipelineException`, which the global middleware maps to **HTTP 422 Unprocessable Entity** with a clear message — no stack trace leaks in production.
+Failures map to clear status codes, and no stack trace leaks in production:
+
+| Situation | Status |
+|-----------|--------|
+| Pipeline failure (no schema index, unsafe SQL after retries, query rejected by PostgreSQL) | `422` with message |
+| AI engine / model server error | `502` |
+| AI engine or model server timeout | `504` |
+| AI engine unreachable / circuit open | `503` |
 
 ---
 
@@ -326,41 +352,38 @@ Each stage failure raises a `PipelineException`, which the global middleware map
 
 | Decision | Rationale |
 |----------|-----------|
-| RAG architecture | Keeps LLM prompts small and focused — only relevant tables included |
+| Separate Python AI engine | AI tooling is Python-first; LLM workloads scale and deploy independently of the API |
+| Gateway owns auth, rate limits, execution | One trust boundary; the LLM-facing service never reads user data |
+| Shared service key (`X-Engine-Key`) + no public port | The engine is reachable only by the gateway |
+| Validation on both sides + `READ ONLY` transaction | A missed keyword (e.g. `nextval()`) is still stopped by PostgreSQL |
+| Structured LLM output with self-correction | Fewer failed requests; explicit confidence and clarification signals |
+| RAG architecture | Keeps LLM prompts small and focused: only relevant tables included |
 | pgvector for embeddings | No extra infrastructure; everything stays in PostgreSQL |
-| Interfaces on every service | Enables unit testing with Moq; allows swapping backends (e.g. OpenAI instead of llama.cpp) |
-| `IOptions<LlamaOptions>` + `ValidateOnStart` | Bad configuration fails at startup, not at first request |
+| `IOptions<T>` + `ValidateOnStart` | Bad configuration fails at startup, not at first request |
 | `PipelineException` + 422 | Clear user-facing errors without exposing internals |
-| Singletons for stateless services | `SqlValidatorService` and `PromptBuilderService` are never re-allocated |
-| Polly resilience on HTTP clients | LLM inference is unreliable; 2 automatic retries before giving up |
-| Single batched schema query | Eliminates N+1 round-trips (was 1+N queries for N tables at startup) |
-| `[GeneratedRegex]` on validator | Regex patterns compiled at build time, not per-call |
-
----
-
-## Running Tests
-
-```bash
-cd OpsPilotAI.Tests
-dotnet test --verbosity normal
-```
-
-Tests cover `SqlValidatorService` (safety rules), `QueryOrchestrationService` (pipeline logic), and `PromptBuilderService` (prompt construction) — all using Moq with zero real dependencies.
+| Polly resilience on the engine client | Retries, per-attempt timeout and circuit breaker; `HttpClient.Timeout` disabled so retries aren't cut off |
 
 ---
 
 ## Troubleshooting
 
-**App refuses to start — "Llama SQL model is not configured"**
-- Verify the `Llama` section exists in `appsettings.json` with all required fields.
+**App refuses to start: options validation failed**
+- `AiEngine:ApiKey` and at least one `Authentication:ApiKeys` entry are required (min 16 characters each).
 
-**`/diagnostics/populate-vector-db` returns an error**
-- Ensure llama.cpp is running and reachable at the configured embedding URL.
-- Check `docker compose logs app` for the actual exception.
+**`401` from every endpoint**
+- Send `X-Api-Key` with a key listed under `Authentication:ApiKeys`.
 
-**Vector search returns no results**
-- Run `POST /diagnostics/populate-vector-db` first; the vector DB is empty on a fresh install.
-- If pgvector extension is missing: `docker compose exec db psql -U opspilot -d opspilotdb -c "CREATE EXTENSION vector;"`
+**`502` "AI engine authentication failed"**
+- `AiEngine:ApiKey` (gateway) and `ENGINE_API_KEY` (engine) differ.
+
+**`422` "No relevant schema could be found"**
+- Run `POST /diagnostics/populate-vector-db` first; the index is empty on a fresh install.
+
+**`/healthz` reports `Degraded`**
+- The gateway is up but the AI engine is unreachable or its database check fails. Check `docker compose logs ai-engine`.
+
+**LLM timeouts**
+- Raise the engine's `LLM_TIMEOUT_SECONDS` and the gateway's `AiEngine:TimeoutSeconds` together.
 
 **Need to re-run the SQL init script**
 - The init script only runs on a fresh volume. To replay it:
@@ -369,20 +392,16 @@ Tests cover `SqlValidatorService` (safety rules), `QueryOrchestrationService` (p
   docker compose up -d
   ```
 
-**llama.cpp connection timeout**
-- Increase `Llama:SqlTimeoutSeconds` in `appsettings.json` (default: 300s).
-- Verify `LLAMA_SQL_BASE_URL` in `.env` points to your llama.cpp server.
-
 ---
 
 ## Future Enhancements
 
-- [ ] Authentication / RBAC (architecture is auth-ready — plug middleware into the pipeline)
+- [ ] JWT / OIDC authentication and per-user RBAC on tables
 - [ ] Query result caching for repeated questions
 - [ ] Streaming SQL generation responses
 - [ ] Multi-database support (connection-per-tenant)
 - [ ] Result pagination
-- [ ] OpenTelemetry traces for the full pipeline
+- [ ] OpenTelemetry traces across gateway and engine
 - [ ] SQL formatting before display
 - [ ] Admin UI for vector DB management
 

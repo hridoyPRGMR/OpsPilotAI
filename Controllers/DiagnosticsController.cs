@@ -1,30 +1,40 @@
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.RateLimiting;
+using OpsPilotAI.Features.Query.Models;
 using OpsPilotAI.Features.Query.Services;
+using OpsPilotAI.Infrastructure.AiEngine;
+using OpsPilotAI.Infrastructure.Security;
 
 namespace OpsPilotAI.Controllers;
 
 /// <summary>
 /// Pipeline diagnostics — exposes each pipeline stage individually for debugging.
-/// Replaces AiTestController and AiController.
-///
-/// These endpoints are NOT feature-flagged but their route prefix clearly marks them
-/// as non-production; they can be conditionally registered later when auth is added.
+/// Retrieval, prompt and generation stages are served by the AI engine; validation and
+/// execution are the gateway's own. All routes require an API key.
 /// </summary>
 [ApiController]
 [Route("diagnostics")]
+[EnableRateLimiting(RateLimitingOptions.ApiPolicy)]
 public sealed class DiagnosticsController(
-    IRetrieverService retriever,
-    IPromptBuilderService promptBuilder,
+    IAiEngineClient aiEngine,
     ISqlValidatorService sqlValidator,
-    IQueryExecutionService execution) : ControllerBase
+    IQueryExecutionService execution,
+    IOptions<QueryExecutionOptions> executionOptions) : ControllerBase
 {
-    // ── Vector store ────────────────────────────────────────────────────────────
+    // ── AI engine: schema index + retrieval ─────────────────────────────────────
 
+    /// <summary>Re-introspects the database and rebuilds the schema embedding index.</summary>
     [HttpPost("populate-vector-db")]
+    [EnableRateLimiting(RateLimitingOptions.AiPolicy)]
     public async Task<IActionResult> PopulateVectorDb(CancellationToken cancellationToken)
     {
-        await retriever.PopulateVectorDatabaseAsync(cancellationToken);
-        return Ok(new { message = "Vector database populated successfully." });
+        var result = await aiEngine.RebuildSchemaIndexAsync(cancellationToken);
+        return Ok(new
+        {
+            message = "Vector database populated successfully.",
+            result.TablesIndexed,
+            result.ElapsedMs
+        });
     }
 
     [HttpGet("retrieve")]
@@ -36,39 +46,39 @@ public sealed class DiagnosticsController(
         if (string.IsNullOrWhiteSpace(query))
             return BadRequest(new { error = "query parameter is required." });
 
-        var results = await retriever.RetrieveRelevantSchemaAsync(query, topK, cancellationToken);
-        return Ok(results);
+        if (topK is < 1 or > 20)
+            return BadRequest(new { error = "topK must be between 1 and 20." });
+
+        return Ok(await aiEngine.RetrieveSchemaAsync(query, topK, cancellationToken));
     }
 
-    // ── Prompt ──────────────────────────────────────────────────────────────────
+    // ── AI engine: prompt + generation (no execution) ───────────────────────────
 
     [HttpPost("prompt")]
     public async Task<IActionResult> BuildPrompt(
         [FromBody] QuestionRequest request,
-        CancellationToken cancellationToken)
-    {
-        var schema = await retriever.RetrieveRelevantSchemaAsync(request.Question, topK: 5, cancellationToken);
-        var prompt = promptBuilder.BuildSqlGenerationPrompt(request.Question, schema);
+        CancellationToken cancellationToken) =>
+        Ok(await aiEngine.PreviewPromptAsync(request.Question, cancellationToken));
 
-        return Ok(new
-        {
-            prompt,
-            relevantTables = schema.Select(s => s.TableName)
-        });
-    }
+    [HttpPost("generate-sql")]
+    [EnableRateLimiting(RateLimitingOptions.AiPolicy)]
+    public async Task<IActionResult> GenerateSql(
+        [FromBody] QuestionRequest request,
+        CancellationToken cancellationToken) =>
+        Ok(await aiEngine.GenerateSqlAsync(request.Question, cancellationToken));
 
-    // ── Validation ──────────────────────────────────────────────────────────────
+    // ── Gateway: validation ─────────────────────────────────────────────────────
 
     [HttpPost("validate-sql")]
     public IActionResult ValidateSql([FromBody] SqlRequest request)
     {
         var (isValid, message) = sqlValidator.Validate(request.Sql);
-        var withLimit = isValid ? sqlValidator.EnsureLimit(request.Sql) : request.Sql;
+        var withLimit = isValid ? sqlValidator.EnsureLimit(request.Sql, executionOptions.Value.MaxRows) : request.Sql;
 
         return Ok(new { isValid, message, sql = withLimit });
     }
 
-    // ── Execution ───────────────────────────────────────────────────────────────
+    // ── Gateway: read-only execution ────────────────────────────────────────────
 
     [HttpPost("execute")]
     public async Task<IActionResult> Execute(
@@ -79,7 +89,7 @@ public sealed class DiagnosticsController(
         if (!isValid)
             return BadRequest(new { error = message });
 
-        var safeSql = sqlValidator.EnsureLimit(request.Sql);
+        var safeSql = sqlValidator.EnsureLimit(request.Sql, executionOptions.Value.MaxRows);
         var result  = await execution.ExecuteAsync(safeSql, cancellationToken);
 
         return Ok(result);

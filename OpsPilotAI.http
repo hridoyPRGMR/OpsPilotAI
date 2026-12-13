@@ -1,6 +1,30 @@
-@OpsPilotAI_HostAddress = http://localhost:5010
+@host = http://localhost:5010
+# Matches Authentication:ApiKeys in appsettings.Development.json
+@apiKey = dev-api-key-change-me-0001
 
-GET {{OpsPilotAI_HostAddress}}/weatherforecast/
-Accept: application/json
+### Health (anonymous)
+GET {{host}}/healthz
 
-###
+### Build the schema index (AI engine)
+POST {{host}}/diagnostics/populate-vector-db
+X-Api-Key: {{apiKey}}
+
+### Ask a question end-to-end
+POST {{host}}/api/query
+Content-Type: application/json
+X-Api-Key: {{apiKey}}
+
+{ "question": "How many films are in the Action category?" }
+
+### Generate SQL only (no execution)
+POST {{host}}/diagnostics/generate-sql
+Content-Type: application/json
+X-Api-Key: {{apiKey}}
+
+{ "question": "Top 5 customers by total payments" }
+
+### Missing key -> 401
+POST {{host}}/api/query
+Content-Type: application/json
+
+{ "question": "How many films?" }

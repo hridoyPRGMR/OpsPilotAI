@@ -1,11 +1,14 @@
+using System.Globalization;
+using System.Threading.RateLimiting;
+using Microsoft.AspNetCore.Authentication;
+using Microsoft.AspNetCore.Authorization;
+using Microsoft.Extensions.Diagnostics.HealthChecks;
 using Microsoft.Extensions.Http.Resilience;
-using Microsoft.Extensions.Options;
+using OpsPilotAI.Features.Query.Models;
 using OpsPilotAI.Features.Query.Services;
-using OpsPilotAI.Features.Schema.Services;
-using OpsPilotAI.Features.VectorStore.Services;
-using OpsPilotAI.Infrastructure.AI;
-using OpsPilotAI.Infrastructure.Configuration;
+using OpsPilotAI.Infrastructure.AiEngine;
 using OpsPilotAI.Infrastructure.Middleware;
+using OpsPilotAI.Infrastructure.Security;
 using Scalar.AspNetCore;
 using Serilog;
 
@@ -27,99 +30,146 @@ try
         cfg.ReadFrom.Configuration(ctx.Configuration));
 
     // ── Strongly-typed configuration with startup validation ───────────────────
-    // Options pattern instead of reading IConfiguration in constructors.
     // .ValidateDataAnnotations() + .ValidateOnStart() surfaces misconfiguration
     // immediately at startup, not at first request (fail-fast).
     builder.Services
-        .AddOptions<LlamaOptions>()
-        .BindConfiguration(LlamaOptions.SectionName)
+        .AddOptions<AiEngineOptions>()
+        .BindConfiguration(AiEngineOptions.SectionName)
         .ValidateDataAnnotations()
         .ValidateOnStart();
 
-    // ── Database ───────────────────────────────────────────────────────────────
+    builder.Services
+        .AddOptions<ApiKeyAuthOptions>()
+        .BindConfiguration(ApiKeyAuthOptions.SectionName)
+        .ValidateDataAnnotations()
+        .Validate(o => o.ApiKeys.All(k => !string.IsNullOrWhiteSpace(k.ClientId) && k.Key?.Length >= 16),
+            "Every Authentication:ApiKeys entry needs a ClientId and a Key of at least 16 characters.")
+        .ValidateOnStart();
+
+    builder.Services
+        .AddOptions<RateLimitingOptions>()
+        .BindConfiguration(RateLimitingOptions.SectionName)
+        .ValidateDataAnnotations()
+        .ValidateOnStart();
+
+    builder.Services
+        .AddOptions<QueryExecutionOptions>()
+        .BindConfiguration(QueryExecutionOptions.SectionName)
+        .ValidateDataAnnotations()
+        .ValidateOnStart();
+
+    // ── Database (read-only query execution only) ──────────────────────────────
     var connectionString = builder.Configuration.GetConnectionString("DefaultConnection")
         ?? throw new InvalidOperationException(
             "Connection string 'DefaultConnection' is not configured.");
 
     builder.Services.AddNpgsqlDataSource(connectionString);
 
+    // ── AI engine (Python microservice: schema retrieval + LLM orchestration) ──
+    builder.Services
+        .AddHttpClient<IAiEngineClient, AiEngineClient>((sp, client) =>
+        {
+            var opts = sp.GetRequiredService<IOptions<AiEngineOptions>>().Value;
+            client.BaseAddress = new Uri(opts.BaseUrl.TrimEnd('/') + "/");
+            client.DefaultRequestHeaders.Add(AiEngineClient.EngineKeyHeader, opts.ApiKey);
+            // Timeouts are owned by the resilience pipeline below. HttpClient.Timeout would
+            // otherwise cap the *total* across retries and cut them off.
+            client.Timeout = Timeout.InfiniteTimeSpan;
+        })
+        .AddStandardResilienceHandler();
+
+    builder.Services.AddOptions<HttpStandardResilienceOptions>($"{nameof(IAiEngineClient)}-standard")
+        .Configure<IOptions<AiEngineOptions>>((opts, engineOptions) =>
+        {
+            var engine  = engineOptions.Value;
+            var attempt = TimeSpan.FromSeconds(engine.TimeoutSeconds);
+
+            opts.Retry.MaxRetryAttempts = Math.Max(engine.MaxRetryAttempts, 1);
+            opts.Retry.ShouldHandle = engine.MaxRetryAttempts == 0
+                ? _ => ValueTask.FromResult(false)
+                : opts.Retry.ShouldHandle;
+            opts.AttemptTimeout.Timeout      = attempt;
+            opts.TotalRequestTimeout.Timeout = attempt * (engine.MaxRetryAttempts + 1) + TimeSpan.FromSeconds(30);
+            // The circuit breaker sampling window must be at least twice the attempt timeout.
+            opts.CircuitBreaker.SamplingDuration = attempt * 2;
+        });
+
+    // Short-timeout client used only by the health check.
+    builder.Services.AddHttpClient(AiEngineHealthCheck.ClientName, (sp, client) =>
+    {
+        var opts = sp.GetRequiredService<IOptions<AiEngineOptions>>().Value;
+        client.BaseAddress = new Uri(opts.BaseUrl.TrimEnd('/') + "/");
+        client.Timeout = TimeSpan.FromSeconds(5);
+    });
+
     // ── Health checks ──────────────────────────────────────────────────────────
     // /healthz — used by load balancers, Docker, Kubernetes probes.
-    // PostgreSQL check ensures the DB is reachable before traffic is routed in.
+    // An unreachable AI engine reports Degraded (still HTTP 200) rather than taking the gateway down.
     builder.Services.AddHealthChecks()
-        .AddNpgSql(connectionString, name: "postgresql", tags: ["db", "ready"]);
+        .AddNpgSql(connectionString, name: "postgresql", tags: ["db", "ready"])
+        .AddCheck<AiEngineHealthCheck>("ai-engine", failureStatus: HealthStatus.Degraded, tags: ["ai", "ready"]);
 
-    // ── HTTP clients with resilience ───────────────────────────────────────────
-
-    /// 1. AI Completion Client Configuration
-    var completionClientName = "LlamaCompletionClient";
-
+    // ── Authentication / authorization ─────────────────────────────────────────
+    // Every endpoint requires a valid X-Api-Key unless it opts out with AllowAnonymous.
     builder.Services
-        .AddHttpClient<IAiCompletionService, LlamaCompletionService>(completionClientName, (sp, client) =>
+        .AddAuthentication(ApiKeyAuthenticationHandler.SchemeName)
+        .AddScheme<AuthenticationSchemeOptions, ApiKeyAuthenticationHandler>(
+            ApiKeyAuthenticationHandler.SchemeName, _ => { });
+
+    builder.Services.AddAuthorizationBuilder()
+        .SetFallbackPolicy(new AuthorizationPolicyBuilder()
+            .AddAuthenticationSchemes(ApiKeyAuthenticationHandler.SchemeName)
+            .RequireAuthenticatedUser()
+            .Build());
+
+    // ── Rate limiting ──────────────────────────────────────────────────────────
+    // Partitioned per API client (per IP for unauthenticated callers).
+    builder.Services.AddRateLimiter(limiter =>
+    {
+        limiter.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
+        limiter.OnRejected = async (ctx, cancellationToken) =>
         {
-            var opts = sp.GetRequiredService<IOptions<LlamaOptions>>().Value;
-            client.Timeout = TimeSpan.FromSeconds(opts.SqlTimeoutSeconds);
-        })
-        .AddStandardResilienceHandler();
+            if (ctx.Lease.TryGetMetadata(MetadataName.RetryAfter, out var retryAfter))
+                ctx.HttpContext.Response.Headers.RetryAfter =
+                    ((int)Math.Ceiling(retryAfter.TotalSeconds)).ToString(CultureInfo.InvariantCulture);
 
-    builder.Services.AddOptions<HttpStandardResilienceOptions>($"{completionClientName}-standard")
-        .Configure<IOptions<LlamaOptions>>((opts, llamaOptionsWrapper) =>
+            await ctx.HttpContext.Response.WriteAsJsonAsync(new
+            {
+                statusCode = StatusCodes.Status429TooManyRequests,
+                message = "Rate limit exceeded. Retry later."
+            }, cancellationToken);
+        };
+
+        limiter.AddPolicy(RateLimitingOptions.ApiPolicy, ctx =>
         {
-            var llamaOpts = llamaOptionsWrapper.Value;
-            var timeoutSpan = TimeSpan.FromSeconds(llamaOpts.SqlTimeoutSeconds);
-
-            opts.Retry.MaxRetryAttempts = 2;
-            opts.AttemptTimeout.Timeout = timeoutSpan;
-            opts.TotalRequestTimeout.Timeout = timeoutSpan * 3;
-
-            // FIX: Scale the circuit breaker sampling window to handle the long timeout
-            opts.CircuitBreaker.SamplingDuration = timeoutSpan * 2;
+            var opts = ctx.RequestServices.GetRequiredService<IOptions<RateLimitingOptions>>().Value;
+            return FixedWindow(PartitionKey(ctx), opts.ApiPermitLimit, opts.ApiWindowSeconds);
         });
 
-    // 2. Embedding Client Configuration
-    var embeddingClientName = "LlamaEmbeddingClient";
-
-    builder.Services
-        .AddHttpClient<IEmbeddingService, LlamaEmbeddingService>(embeddingClientName, (sp, client) =>
+        limiter.AddPolicy(RateLimitingOptions.AiPolicy, ctx =>
         {
-            var opts = sp.GetRequiredService<IOptions<LlamaOptions>>().Value;
-            client.Timeout = TimeSpan.FromSeconds(opts.EmbeddingTimeoutSeconds);
-        })
-        .AddStandardResilienceHandler();
-
-    builder.Services.AddOptions<HttpStandardResilienceOptions>($"{embeddingClientName}-standard")
-        .Configure<IOptions<LlamaOptions>>((opts, llamaOptionsWrapper) =>
-        {
-            var llamaOpts = llamaOptionsWrapper.Value;
-            var timeoutSpan = TimeSpan.FromSeconds(llamaOpts.EmbeddingTimeoutSeconds);
-
-            opts.Retry.MaxRetryAttempts = 2;
-            opts.AttemptTimeout.Timeout = timeoutSpan;
-            opts.TotalRequestTimeout.Timeout = timeoutSpan * 3;
-
-            // FIX: Scale the circuit breaker sampling window to handle the long timeout
-            opts.CircuitBreaker.SamplingDuration = timeoutSpan * 2;
+            var opts = ctx.RequestServices.GetRequiredService<IOptions<RateLimitingOptions>>().Value;
+            return FixedWindow(PartitionKey(ctx), opts.AiPermitLimit, opts.AiWindowSeconds);
         });
-    // ── Caching ────────────────────────────────────────────────────────────────
-    builder.Services.AddMemoryCache();
 
-    // ── Schema feature ─────────────────────────────────────────────────────────
-    // Scoped: each request gets its own DB connection lifecycle.
-    builder.Services.AddScoped<ISchemaExtractorService, SchemaExtractorService>();
-    builder.Services.AddScoped<IRelationshipGraphService, RelationshipGraphService>();
+        static string PartitionKey(HttpContext ctx) =>
+            ctx.User.Identity is { IsAuthenticated: true, Name: { } client }
+                ? $"client:{client}"
+                : $"ip:{ctx.Connection.RemoteIpAddress}";
 
-    // Singleton: SchemaBuilderService is stateless and string-building only.
-    builder.Services.AddSingleton<ISchemaBuilderService, SchemaBuilderService>();
-
-    // ── Vector store feature ───────────────────────────────────────────────────
-    builder.Services.AddScoped<IVectorStoreService, VectorStoreService>();
+        static RateLimitPartition<string> FixedWindow(string key, int permits, int windowSeconds) =>
+            RateLimitPartition.GetFixedWindowLimiter(key, _ => new FixedWindowRateLimiterOptions
+            {
+                PermitLimit = permits,
+                Window      = TimeSpan.FromSeconds(windowSeconds),
+                QueueLimit  = 0
+            });
+    });
 
     // ── Query feature ──────────────────────────────────────────────────────────
-    builder.Services.AddScoped<IRetrieverService, RetrieverService>();
     builder.Services.AddScoped<IQueryOrchestrationService, QueryOrchestrationService>();
 
-    // Singleton: stateless prompt/validation services — no per-request allocation.
-    builder.Services.AddSingleton<IPromptBuilderService, PromptBuilderService>();
+    // Singleton: stateless validation — no per-request allocation.
     builder.Services.AddSingleton<ISqlValidatorService, SqlValidatorService>();
 
     // Scoped: execution needs a fresh DB connection per request.
@@ -143,26 +193,34 @@ try
         {
             diag.Set("RequestHost", ctx.Request.Host.Value ?? string.Empty);
             diag.Set("RequestScheme", ctx.Request.Scheme);
+            diag.Set("ClientId", ctx.User.Identity?.Name ?? "anonymous");
         };
     });
 
+    app.UseHttpsRedirection();
+
+    // Authentication first (identifies the client), then rate limiting (partitioned by that
+    // client, so unauthenticated floods are limited per IP), then authorization.
+    app.UseAuthentication();
+    app.UseRateLimiter();
+    app.UseAuthorization();
+
     // ── Health endpoints ───────────────────────────────────────────────────────
-    app.MapHealthChecks("/healthz");
+    app.MapHealthChecks("/healthz").AllowAnonymous();
 
     // ── OpenAPI (development only) ─────────────────────────────────────────────
     if (app.Environment.IsDevelopment())
     {
-        app.MapOpenApi();
-        app.MapScalarApiReference();
+        app.MapOpenApi().AllowAnonymous();
+        app.MapScalarApiReference().AllowAnonymous();
     }
 
-    app.UseHttpsRedirection();
     app.MapControllers();
 
     Log.Information("OpsPilotAI started successfully.");
     app.Run();
 }
-catch (Exception ex)
+catch (Exception ex) when (ex is not HostAbortedException)
 {
     Log.Fatal(ex, "OpsPilotAI failed to start.");
     return 1;

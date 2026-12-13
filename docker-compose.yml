@@ -5,7 +5,12 @@
 #   cp .env.example .env   # edit credentials if needed
 #   docker compose up -d
 #
-# The app container depends on db being healthy before starting.
+# Services:
+#   db         PostgreSQL + pgvector
+#   ai-engine  Python FastAPI intelligence layer (schema retrieval + LLM orchestration),
+#              built from the sibling repository ../opspilot-ai-engine. Internal only: no
+#              host port is published; the gateway reaches it on the compose network.
+#   app        .NET gateway: authentication, rate limiting, read-only SQL execution.
 
 services:
   db:
@@ -28,6 +33,33 @@ services:
       retries: 5
       start_period: 15s
 
+  ai-engine:
+    build:
+      context: ../opspilot-ai-engine
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      ENGINE_API_KEY:     "${ENGINE_API_KEY:?Set ENGINE_API_KEY in .env}"
+      DATABASE_URL:       "postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB}"
+      # Local servers by default; point these at any hosted OpenAI-compatible API instead.
+      LLM_BASE_URL:         "${LLM_BASE_URL:-http://host.docker.internal:8080/v1}"
+      LLM_API_KEY:          "${LLM_API_KEY:-local-dev-key}"
+      LLM_MODEL:            "${LLM_MODEL:-qwen2.5-coder}"
+      LLM_TIMEOUT_SECONDS:  "${LLM_TIMEOUT_SECONDS:-300}"
+      LLM_MAX_TOKENS:       "${LLM_MAX_TOKENS:-512}"
+      LLM_REASONING_EFFORT: "${LLM_REASONING_EFFORT:-}"
+      EMBEDDING_BASE_URL:   "${EMBEDDING_BASE_URL:-http://host.docker.internal:8081/v1}"
+      EMBEDDING_API_KEY:    "${EMBEDDING_API_KEY:-local-dev-key}"
+      EMBEDDING_MODEL:      "${EMBEDDING_MODEL:-nomic-embed-text}"
+      EMBEDDING_DIMENSIONS: "${EMBEDDING_DIMENSIONS:-768}"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    expose:
+      - "8000"
+
   app:
     build:
       context: .
@@ -36,13 +68,17 @@ services:
     depends_on:
       db:
         condition: service_healthy
+      ai-engine:
+        condition: service_healthy
     environment:
       ASPNETCORE_ENVIRONMENT: Production
       ConnectionStrings__DefaultConnection: >-
         Host=db;Port=5432;Database=${POSTGRES_DB};
         Username=${POSTGRES_USER};Password=${POSTGRES_PASSWORD}
-      Llama__SqlBaseUrl:       "${LLAMA_SQL_BASE_URL:-http://host.docker.internal:8080}"
-      Llama__EmbeddingBaseUrl: "${LLAMA_EMBEDDING_BASE_URL:-http://host.docker.internal:8081}"
+      AiEngine__BaseUrl: "http://ai-engine:8000"
+      AiEngine__ApiKey:  "${ENGINE_API_KEY:?Set ENGINE_API_KEY in .env}"
+      Authentication__ApiKeys__0__ClientId: "${OPSPILOT_CLIENT_ID:-default}"
+      Authentication__ApiKeys__0__Key:      "${OPSPILOT_API_KEY:?Set OPSPILOT_API_KEY in .env}"
     ports:
       - "${APP_PORT:-5010}:8080"
     healthcheck:

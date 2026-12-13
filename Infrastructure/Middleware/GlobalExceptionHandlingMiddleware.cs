@@ -1,5 +1,8 @@
 using System.Net;
 using OpsPilotAI.Common.Exceptions;
+using OpsPilotAI.Infrastructure.AiEngine;
+using Polly.CircuitBreaker;
+using Polly.Timeout;
 
 namespace OpsPilotAI.Infrastructure.Middleware;
 
@@ -41,6 +44,9 @@ public sealed class GlobalExceptionHandlingMiddleware(
         var (statusCode, message) = exception switch
         {
             PipelineException => (HttpStatusCode.UnprocessableEntity, exception.Message),
+            AiEngineException engine => (engine.UpstreamStatus, "The AI engine failed to process the request."),
+            BrokenCircuitException => (HttpStatusCode.ServiceUnavailable, "The AI engine is temporarily unavailable."),
+            TimeoutRejectedException => (HttpStatusCode.GatewayTimeout, "The AI engine timed out."),
             ArgumentNullException or ArgumentException => (HttpStatusCode.BadRequest, "Invalid request parameters."),
             InvalidOperationException => (HttpStatusCode.BadRequest, exception.Message),
             TimeoutException or TaskCanceledException => (HttpStatusCode.RequestTimeout, "The request timed out."),
