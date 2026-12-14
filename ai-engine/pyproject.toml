@@ -1,0 +1,46 @@
+[project]
+name = "opspilot-ai-engine"
+version = "0.1.0"
+description = "OpsPilot AI Engine: schema retrieval and LLM text-to-SQL orchestration for OpsPilotAI"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "fastapi[standard]>=0.168.0",
+    "openai>=3.68.0",
+    "psycopg[binary,pool]>=3.2",
+    "pydantic>=2.14.4",
+    "pydantic-settings>=2.16.4",
+    "uvicorn>=0.56.0",
+]
+
+[project.scripts]
+opspilot-ai-engine = "opspilot_ai_engine:main"
+
+[build-system]
+requires = ["uv_build>=0.13.15,<0.14.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+    "ruff>=0.17.7",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+# E/W: pycodestyle, F: Pyflakes (unused imports/vars), I: import sorting, UP: modern Python 3.12 syntax, B: bugbear
+select = ["E", "W", "F", "I", "UP", "B"]
+ignore = ["E501"]
+
+[tool.ruff.format]
+quote-style = "double"
+indent-style = "space"
+
+[tool.fastapi]
+entrypoint = "opspilot_ai_engine.main:app"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

@@ -1,49 +1,34 @@
-# Docker Compose for OpsPilotAI local development.
-# Removed deprecated top-level "version" field (obsolete since Compose v2).
+# Docker Compose for OpsPilotAI.
 #
 # Usage:
-#   cp .env.example .env   # edit credentials if needed
+#   cp .env.example .env   # set TARGET_DB_* to YOUR database, plus the API keys
 #   docker compose up -d
 #
 # Services:
-#   db         PostgreSQL + pgvector
 #   ai-engine  Python FastAPI intelligence layer (schema retrieval + LLM orchestration),
-#              built from the sibling repository ../opspilot-ai-engine. Internal only: no
-#              host port is published; the gateway reaches it on the compose network.
+#              built from ./ai-engine. Internal only: no host port is published.
 #   app        .NET gateway: authentication, rate limiting, read-only SQL execution.
+#
+# OpsPilot does not run a database. It connects to YOUR existing one (TARGET_DB_* in .env).
+# A database in another Docker container on this machine: TARGET_DB_HOST=host.docker.internal
+# and TARGET_DB_PORT = the port that container publishes (e.g. 5433).
 
 services:
-  db:
-    image: pgvector/pgvector:pg15
-    restart: unless-stopped
-    env_file: .env
-    environment:
-      POSTGRES_USER:     "${POSTGRES_USER}"
-      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD}"
-      POSTGRES_DB:       "${POSTGRES_DB}"
-    ports:
-      - "${POSTGRES_PORT:-5433}:5432"
-    volumes:
-      - opspilot_pgdata:/var/lib/postgresql/data
-      - ./sql:/docker-entrypoint-initdb.d:ro
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
-      interval: 10s
-      timeout: 5s
-      retries: 5
-      start_period: 15s
-
   ai-engine:
     build:
-      context: ../opspilot-ai-engine
+      context: ./ai-engine
       dockerfile: Dockerfile
     restart: unless-stopped
-    depends_on:
-      db:
-        condition: service_healthy
     environment:
-      ENGINE_API_KEY:     "${ENGINE_API_KEY:?Set ENGINE_API_KEY in .env}"
-      DATABASE_URL:       "postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB}"
+      ENGINE_API_KEY:    "${ENGINE_API_KEY:?Set ENGINE_API_KEY in .env}"
+      DATABASE_URL: >-
+        host=${TARGET_DB_HOST:-host.docker.internal}
+        port=${TARGET_DB_PORT:-5432}
+        dbname=${TARGET_DB_NAME:?Set TARGET_DB_NAME in .env}
+        user=${TARGET_DB_USER:?Set TARGET_DB_USER in .env}
+        password=${TARGET_DB_PASSWORD:?Set TARGET_DB_PASSWORD in .env}
+        sslmode=${TARGET_DB_SSLMODE:-prefer}
+      DB_SCHEMA:          "${TARGET_DB_SCHEMA:-public}"
       # Local servers by default; point these at any hosted OpenAI-compatible API instead.
       LLM_BASE_URL:         "${LLM_BASE_URL:-http://host.docker.internal:8080/v1}"
       LLM_API_KEY:          "${LLM_API_KEY:-local-dev-key}"
@@ -66,19 +51,25 @@ services:
       dockerfile: Dockerfile
     restart: unless-stopped
     depends_on:
-      db:
-        condition: service_healthy
       ai-engine:
         condition: service_healthy
     environment:
       ASPNETCORE_ENVIRONMENT: Production
+      # API docs at http://localhost:5010/scalar. Set ENABLE_API_DOCS=false in .env to hide them.
+      OpenApi__Enabled: "${ENABLE_API_DOCS:-true}"
       ConnectionStrings__DefaultConnection: >-
-        Host=db;Port=5432;Database=${POSTGRES_DB};
-        Username=${POSTGRES_USER};Password=${POSTGRES_PASSWORD}
+        Host=${TARGET_DB_HOST:-host.docker.internal};
+        Port=${TARGET_DB_PORT:-5432};
+        Database=${TARGET_DB_NAME:?Set TARGET_DB_NAME in .env};
+        Username=${TARGET_DB_USER:?Set TARGET_DB_USER in .env};
+        Password=${TARGET_DB_PASSWORD:?Set TARGET_DB_PASSWORD in .env};
+        SSL Mode=${TARGET_DB_SSLMODE:-prefer}
       AiEngine__BaseUrl: "http://ai-engine:8000"
       AiEngine__ApiKey:  "${ENGINE_API_KEY:?Set ENGINE_API_KEY in .env}"
       Authentication__ApiKeys__0__ClientId: "${OPSPILOT_CLIENT_ID:-default}"
       Authentication__ApiKeys__0__Key:      "${OPSPILOT_API_KEY:?Set OPSPILOT_API_KEY in .env}"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     ports:
       - "${APP_PORT:-5010}:8080"
     healthcheck:
@@ -86,6 +77,3 @@ services:
       interval: 15s
       timeout: 5s
       retries: 3
-
-volumes:
-  opspilot_pgdata:

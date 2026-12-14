@@ -177,7 +177,25 @@ try
 
     // ── API / OpenAPI ──────────────────────────────────────────────────────────
     builder.Services.AddControllers();
-    builder.Services.AddOpenApi();
+    // Advertise the X-Api-Key scheme so Scalar shows an auth box and sends the key on every request.
+    builder.Services.AddOpenApi(options => options.AddDocumentTransformer((document, _, _) =>
+    {
+        document.Components ??= new Microsoft.OpenApi.OpenApiComponents();
+        document.Components.SecuritySchemes ??= new Dictionary<string, Microsoft.OpenApi.IOpenApiSecurityScheme>();
+        document.Components.SecuritySchemes[ApiKeyAuthenticationHandler.SchemeName] = new Microsoft.OpenApi.OpenApiSecurityScheme
+        {
+            Type        = Microsoft.OpenApi.SecuritySchemeType.ApiKey,
+            In          = Microsoft.OpenApi.ParameterLocation.Header,
+            Name        = ApiKeyAuthenticationHandler.HeaderName,
+            Description = "Your OPSPILOT_API_KEY.",
+        };
+        document.Security ??= [];
+        document.Security.Add(new Microsoft.OpenApi.OpenApiSecurityRequirement
+        {
+            [new Microsoft.OpenApi.OpenApiSecuritySchemeReference(ApiKeyAuthenticationHandler.SchemeName, document)] = [],
+        });
+        return Task.CompletedTask;
+    }));
 
     // ── Build ──────────────────────────────────────────────────────────────────
     var app = builder.Build();
@@ -208,8 +226,8 @@ try
     // ── Health endpoints ───────────────────────────────────────────────────────
     app.MapHealthChecks("/healthz").AllowAnonymous();
 
-    // ── OpenAPI (development only) ─────────────────────────────────────────────
-    if (app.Environment.IsDevelopment())
+    // ── OpenAPI + Scalar (development, or when OpenApi:Enabled=true, e.g. in Docker) ──
+    if (app.Environment.IsDevelopment() || app.Configuration.GetValue<bool>("OpenApi:Enabled"))
     {
         app.MapOpenApi().AllowAnonymous();
         app.MapScalarApiReference().AllowAnonymous();

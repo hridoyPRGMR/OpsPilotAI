@@ -1,0 +1,58 @@
+from functools import lru_cache
+
+from pydantic import Field, SecretStr
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    """Engine configuration, read from environment variables (or a local .env file).
+
+    Every field maps to an upper-case env var, e.g. ``llm_base_url`` -> ``LLM_BASE_URL``.
+    """
+
+    model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
+
+    # ── Service ────────────────────────────────────────────────────────────────
+    # Shared secret the .NET gateway sends in X-Engine-Key. The engine is an internal
+    # service: end-user authentication and rate limiting live in the .NET backend.
+    engine_api_key: SecretStr = Field(min_length=16)
+    log_level: str = "INFO"
+
+    # ── Database ───────────────────────────────────────────────────────────────
+    # YOUR database: schema introspection (information_schema) + the schema_embeddings index
+    # (needs pgvector). Accepts a postgresql:// URL or libpq 'host=... dbname=...' string.
+    # The engine never executes generated SQL; that is the .NET backend's job.
+    database_url: str = "postgresql://postgres:your-password@localhost:5432/yourdb"
+    db_schema: str = "public"
+    db_pool_min_size: int = Field(default=1, ge=1)
+    db_pool_max_size: int = Field(default=5, ge=1)
+
+    # ── LLM (any OpenAI-compatible server: llama.cpp, Ollama, vLLM, OpenAI) ───
+    llm_base_url: str = "http://localhost:8080/v1"
+    llm_api_key: SecretStr = SecretStr("local-dev-key")
+    llm_model: str = "qwen2.5-coder"
+    llm_temperature: float = Field(default=0.0, ge=0.0, le=2.0)
+    llm_max_tokens: int = Field(default=512, ge=64)
+    llm_timeout_seconds: float = Field(default=300, gt=0)
+    # Attempts include self-correction retries after a rejected (unsafe/invalid) answer.
+    llm_max_attempts: int = Field(default=2, ge=1, le=5)
+    # Optional, for hosted reasoning models (e.g. "low" for Gemini 3+/4). Unset = not sent.
+    llm_reasoning_effort: str | None = None
+
+    # ── Embeddings ─────────────────────────────────────────────────────────────
+    embedding_base_url: str = "http://localhost:8081/v1"
+    embedding_api_key: SecretStr = SecretStr("local-dev-key")
+    embedding_model: str = "nomic-embed-text"
+    embedding_dimensions: int = Field(default=768, ge=1)
+    embedding_batch_size: int = Field(default=16, ge=1)
+    embedding_timeout_seconds: float = Field(default=120, gt=0)
+
+    # ── Retrieval / generation ─────────────────────────────────────────────────
+    retrieval_top_k: int = Field(default=5, ge=1, le=20)
+    schema_cache_seconds: int = Field(default=600, ge=0)
+    max_result_rows: int = Field(default=100, ge=1)
+
+
+@lru_cache
+def get_settings() -> Settings:
+    return Settings()  # type: ignore[call-arg]  # values come from the environment

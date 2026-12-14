@@ -2,14 +2,14 @@
 
 ## About This Project
 
-**OpsPilotAI** is a production-grade Text-to-SQL platform that converts natural language questions into executable SQL queries using AI. It uses a Retrieval-Augmented Generation (RAG) pipeline backed by PostgreSQL pgvector for semantic schema retrieval, and a local LLM (llama.cpp or any OpenAI-compatible server) for inference. No cloud dependency is required.
+**OpsPilotAI** is a production-grade Text-to-SQL platform that converts natural language questions into executable SQL queries using AI. You point it at **your existing PostgreSQL database**, and it answers questions about it. It uses a Retrieval-Augmented Generation (RAG) pipeline backed by pgvector for semantic schema retrieval, and any OpenAI-compatible LLM for inference: a local server (llama.cpp, Ollama) or a hosted API (OpenAI, Google Gemini).
 
 <img width="1130" height="700" alt="screenshot" src="https://github.com/user-attachments/assets/d087659e-0a65-4930-be7d-bdf50bc374da" />
 
 ### Project Goals
 
 - Enable non-technical users to query databases using natural language
-- Provide intelligent, context-aware SQL generation using a local LLM
+- Provide intelligent, context-aware SQL generation using a local or hosted LLM
 - Ensure database safety through SQL validation and read-only execution
 - Serve as a production-ready reference architecture for text-to-SQL systems in .NET 10 + Python
 
@@ -37,7 +37,7 @@ OpsPilotAI is split into two services with a hard boundary between **trust** and
 | Schema retrieval, prompts, LLM calls | Python engine | The AI/ML ecosystem lives in Python; it can evolve and scale independently |
 | SQL safety | Both | The engine rejects unsafe drafts (and asks the model to correct them); the gateway re-validates and executes inside a `READ ONLY` transaction |
 
-The engine lives in a sibling repository: **[`../opspilot-ai-engine`](../opspilot-ai-engine)**.
+The engine lives in this repository under **[`ai-engine/`](ai-engine/)** (see its [README](ai-engine/README.md)).
 
 ---
 
@@ -53,7 +53,9 @@ The engine lives in a sibling repository: **[`../opspilot-ai-engine`](../opspilo
 - **Resilient HTTP**: Polly retry, timeout and circuit breaker on the gateway → engine call
 - **Structured Logging**: Serilog with per-request correlation and file rolling
 - **Health Checks**: `/healthz` probes PostgreSQL and the AI engine (engine outage = `Degraded`)
-- **Containerised**: Docker Compose runs PostgreSQL, the AI engine and the gateway together
+- **Bring your own database**: connects to an existing PostgreSQL database (local, in Docker, or on a server), configured once in `.env`
+- **Containerised**: Docker Compose runs the AI engine and the gateway together
+- **Interactive API docs**: Scalar at `/scalar`, with an `X-Api-Key` auth box
 
 ---
 
@@ -62,10 +64,10 @@ The engine lives in a sibling repository: **[`../opspilot-ai-engine`](../opspilo
 | Component | Technology |
 |-----------|------------|
 | Gateway | .NET 10 ASP.NET Core Web API |
-| AI engine | Python 3.12, FastAPI, OpenAI SDK, psycopg 3 ([opspilot-ai-engine](../opspilot-ai-engine)) |
-| Database | PostgreSQL 15 + pgvector extension (768 dimensions) |
-| LLM | Qwen2.5-Coder via llama.cpp (any OpenAI-compatible server) |
-| Embeddings | nomic-embed-text (768 dimensions) |
+| AI engine | Python 3.12, FastAPI, OpenAI SDK, psycopg 3 ([ai-engine/](ai-engine/)) |
+| Database | Your existing PostgreSQL database, with the pgvector extension enabled |
+| LLM | Any OpenAI-compatible chat API: local (Qwen2.5-Coder via llama.cpp) or hosted (OpenAI, Gemini) |
+| Embeddings | Any OpenAI-compatible embeddings API, e.g. `nomic-embed-text` (768), `text-embedding-3-small` (1536), `gemini-embedding-2` (3072) |
 | Data access (gateway) | Dapper + Npgsql |
 | Logging | Serilog |
 | Resilience | Polly v8 via `Microsoft.Extensions.Http.Resilience` |
@@ -109,11 +111,10 @@ OpsPilotAI/
 │   ├── SchemaController.cs             # GET  /schema/*   (proxied to the engine)
 │   └── DiagnosticsController.cs        # /diagnostics/*   (pipeline debug)
 │
-├── sql/
-│   └── 01_init.sql                     # Enables pgvector
+├── ai-engine/                          # Python FastAPI AI engine (own README, Dockerfile, tests)
 ├── Dockerfile                          # Multi-stage, non-root user
-├── docker-compose.yml                  # db + ai-engine + app
-├── .env.example
+├── docker-compose.yml                  # ai-engine + app (connects to your database)
+├── .env.example                        # template for .env, the one config file for Docker
 └── Program.cs
 ```
 
@@ -128,33 +129,72 @@ OpsPilotAI/
 | .NET SDK | 10.0+ |
 | Python + [uv](https://docs.astral.sh/uv/) | 3.12+ (for running the engine outside Docker) |
 | Docker + Docker Compose | Latest |
-| LLM + embedding servers | Any OpenAI-compatible build (llama.cpp, Ollama, vLLM) |
-| Models | `qwen2.5-coder` (SQL), `nomic-embed-text` (embeddings) |
+| PostgreSQL | Your existing database, with [pgvector](https://github.com/pgvector/pgvector) available |
+| LLM + embeddings | A local OpenAI-compatible server (llama.cpp, Ollama, vLLM) or a hosted API key (OpenAI, Gemini) |
 
-Clone both repositories side by side:
+Both services live in this repository: the .NET gateway at the root and the Python engine in [`ai-engine/`](ai-engine/).
+
+### Your database
+
+OpsPilot does not run or create a database. It connects to **your existing PostgreSQL database** and answers questions about it. You set the connection once in `.env`; both services use it:
 
 ```
-parent/
-├── OpsPilotAI/
-└── opspilot-ai-engine/
+TARGET_DB_HOST=host.docker.internal   # see the table below
+TARGET_DB_PORT=5432
+TARGET_DB_NAME=yourdb
+TARGET_DB_USER=postgres
+TARGET_DB_PASSWORD=your-password
+TARGET_DB_SCHEMA=public               # schema holding your tables
+TARGET_DB_SSLMODE=prefer              # require for most hosted servers
 ```
+
+| Where your database runs | `TARGET_DB_HOST` | `TARGET_DB_PORT` |
+|--------------------------|------------------|------------------|
+| Installed on this machine (e.g. Windows + pgAdmin) | `host.docker.internal` | its port, usually `5432` |
+| In another Docker container on this machine | `host.docker.internal` | the port it publishes, e.g. `5433` |
+| On a server / hosted | its hostname or IP | its port |
+
+**pgvector.** OpsPilot stores a small index in your database and needs the pgvector extension for it. Getting it takes two steps:
+
+1. **Installed on the server.** pgvector must exist where PostgreSQL runs. A database connection can't install it.
+   - Docker: use the `pgvector/pgvector:pgNN` image instead of `postgres:NN` (same major version, same data volume; your data is kept).
+   - Windows / Linux install: [pgvector installation](https://github.com/pgvector/pgvector#installation).
+   - Hosted (AWS RDS, Azure, Supabase, Neon): already available.
+2. **Enabled in your database.** OpsPilot runs `CREATE EXTENSION IF NOT EXISTS vector` itself when it builds the index, if the user is allowed to (e.g. `postgres`). Otherwise run it once yourself, as an admin, in pgAdmin.
+
+**What OpsPilot changes in your database:** it adds one table, `schema_embeddings`, with a description and embedding of each of your tables. It never changes your own tables, and generated SQL runs inside a `READ ONLY` transaction.
+
+**Database installed on this machine:** PostgreSQL must accept connections from Docker. Set `listen_addresses = '*'` in `postgresql.conf`, add a `host` line for your database in `pg_hba.conf`, and restart PostgreSQL.
+
+#### Moving a pgAdmin database into Docker
+
+If your database is on Windows (pgAdmin) and you want it in Docker instead:
+
+1. Start a PostgreSQL server with pgvector (use your PostgreSQL major version; check with `SELECT version();`):
+   ```powershell
+   docker run -d --name mydb -e POSTGRES_PASSWORD=mypass -p 5433:5432 -v mydb_data:/var/lib/postgresql/data pgvector/pgvector:pg17
+   ```
+2. In pgAdmin, back up your database (**Backup...**, format **Custom**).
+3. Register the new server in pgAdmin (`localhost`, port `5433`, user `postgres`), create a database, then **Restore...** the backup into it with **Do not save Owner** enabled.
+4. In `.env`: `TARGET_DB_HOST=host.docker.internal`, `TARGET_DB_PORT=5433`, and that database's name, user and password.
 
 ---
 
 ### Option A: Docker Compose (recommended)
 
-Starts PostgreSQL, the AI engine **and** the gateway. The engine is not published on a host port; only the gateway is reachable.
+Starts the AI engine and the gateway, both connected to your database. The engine is not published on a host port; only the gateway is reachable.
 
 ```bash
 # 1. Copy and edit the environment file
 cp .env.example .env
-#    Set OPSPILOT_API_KEY and ENGINE_API_KEY to long random values,
-#    and LLM_BASE_URL / EMBEDDING_BASE_URL to your model servers.
+#    Set TARGET_DB_* to your database (set once; both services use it),
+#    OPSPILOT_API_KEY and ENGINE_API_KEY to long random values,
+#    and LLM_* / EMBEDDING_* to your model servers or hosted API.
 
 # 2. Start everything
 docker compose up -d --build
 
-# 3. Build the schema index (first run, and after schema changes)
+# 3. Build the schema index (first run, after schema changes, and after changing the embedding model)
 curl -X POST http://localhost:5010/diagnostics/populate-vector-db \
      -H "X-Api-Key: <OPSPILOT_API_KEY>"
 
@@ -165,24 +205,25 @@ curl -X POST http://localhost:5010/api/query \
      -d '{"question": "How many films are in the Action category?"}'
 ```
 
+Or use the API docs at **http://localhost:5010/scalar**. Enter your `OPSPILOT_API_KEY` in the authentication box (header `X-Api-Key`) and send requests from the browser. Set `ENABLE_API_DOCS=false` in `.env` to turn the docs off.
+
+In Docker, the root `.env` is the **only** config file. `docker compose` passes its values to both containers. Edit it, then run `docker compose up -d` again to apply changes.
+
 ---
 
 ### Option B: Run locally (development)
 
-1. Start the database:
-   ```bash
-   cp .env.example .env
-   docker compose up -d db
-   ```
+Outside Docker, each service reads its own config (the engine reads `ai-engine/.env`, which is used only here), so your database goes in two places: `DATABASE_URL` in `ai-engine/.env` and `ConnectionStrings:DefaultConnection` in `appsettings.Development.json`. Use `localhost` as the host here, not `host.docker.internal`.
 
-2. Start the AI engine (see its README for all settings):
+1. Start the AI engine (see its README for all settings):
    ```bash
-   cd ../opspilot-ai-engine
-   cp .env.example .env          # ENGINE_API_KEY must match AiEngine:ApiKey below
+   cd ai-engine
+   # create ai-engine/.env with ENGINE_API_KEY, DATABASE_URL, LLM_* and EMBEDDING_*
+   # (variables listed in ai-engine/README.md; ENGINE_API_KEY must match AiEngine:ApiKey)
    uv run opspilot-ai-engine     # http://127.0.0.1:8000
    ```
 
-3. Start the gateway:
+2. Start the gateway:
    - macOS / Linux:
      ```bash
      ASPNETCORE_URLS=http://localhost:5010 dotnet run --project OpsPilotAI.csproj
@@ -192,9 +233,9 @@ curl -X POST http://localhost:5010/api/query \
      $env:ASPNETCORE_URLS='http://localhost:5010'; dotnet run --project OpsPilotAI.csproj
      ```
 
-   `appsettings.Development.json` ships a dev API key (`dev-api-key-change-me-0001`) and a dev engine key (`dev-engine-key-change-me-0001`, matching the engine's `.env.example`).
+   `appsettings.Development.json` ships a dev API key (`dev-api-key-change-me-0001`) and a dev engine key (`dev-engine-key-change-me-0001`); use the same value as `ENGINE_API_KEY` in `ai-engine/.env`.
 
-4. Build the index and query. [OpsPilotAI.http](OpsPilotAI.http) has ready-made requests:
+3. Build the index and query. [OpsPilotAI.http](OpsPilotAI.http) has ready-made requests:
    ```bash
    curl -X POST http://localhost:5010/diagnostics/populate-vector-db -H "X-Api-Key: dev-api-key-change-me-0001"
    curl -X POST http://localhost:5010/api/query \
@@ -211,8 +252,8 @@ All settings live in `appsettings.json` (defaults) and `appsettings.Development.
 ```jsonc
 {
   "ConnectionStrings": {
-    // Used only for executing validated, read-only SQL. Prefer a role with SELECT-only grants.
-    "DefaultConnection": "Host=localhost;Port=5433;Database=opspilotdb;Username=opspilot;Password=opspilot_pass"
+    // Your database: validated SQL runs here inside a READ ONLY transaction.
+    "DefaultConnection": "Host=localhost;Port=5432;Database=yourdb;Username=postgres;Password=your-password"
   },
   "AiEngine": {
     "BaseUrl": "http://127.0.0.1:8000",   // opspilot-ai-engine
@@ -240,7 +281,7 @@ All settings live in `appsettings.json` (defaults) and `appsettings.Development.
 
 ## API Endpoints
 
-Every endpoint except `/healthz` (and OpenAPI/Scalar in Development) requires an `X-Api-Key` header.
+Every endpoint except `/healthz` and the API docs (`/scalar`, `/openapi/v1.json`) requires an `X-Api-Key` header.
 Missing or invalid key → `401`. Rate limit exceeded → `429` with `Retry-After`.
 
 ### Production
@@ -379,18 +420,32 @@ Failures map to clear status codes, and no stack trace leaks in production:
 **`422` "No relevant schema could be found"**
 - Run `POST /diagnostics/populate-vector-db` first; the index is empty on a fresh install.
 
+**Index build fails: "pgvector is not installed on this PostgreSQL server"**
+- pgvector is missing on the server itself. See [Your database](#your-database): for Docker, switch the image to `pgvector/pgvector:pgNN`.
+
+**Index build fails: "pgvector is installed but not enabled"**
+- Run `CREATE EXTENSION vector;` once in your database as an admin user.
+
+**Engine can't connect to a database on this machine**
+- Use `TARGET_DB_HOST=host.docker.internal`, not `localhost` (inside a container, `localhost` is the container).
+- For PostgreSQL installed on Windows, allow remote connections (`listen_addresses`, `pg_hba.conf`) and restart it.
+
 **`/healthz` reports `Degraded`**
 - The gateway is up but the AI engine is unreachable or its database check fails. Check `docker compose logs ai-engine`.
 
-**LLM timeouts**
+**LLM timeouts with a local model**
 - Raise the engine's `LLM_TIMEOUT_SECONDS` and the gateway's `AiEngine:TimeoutSeconds` together.
 
-**Need to re-run the SQL init script**
-- The init script only runs on a fresh volume. To replay it:
-  ```bash
-  docker compose down -v   # destroys the opspilot_pgdata volume
-  docker compose up -d
-  ```
+**Requests hang for minutes with a hosted API (e.g. Gemini)**
+- A healthy hosted model answers in seconds; a stuck call waits for the full timeout and is then retried. Set `LLM_TIMEOUT_SECONDS=20` in `.env` so stuck calls fail fast.
+- Check `docker compose logs ai-engine` for the provider's error.
+
+**Gemini errors**
+- `429` with `limit: 0`: your key's free tier has no quota for that model. Use a model your tier allows, or enable billing.
+- `503` "high demand": Google's servers are overloaded. It's temporary; retry later.
+
+**`localhost:8080` shows "Not Found"**
+- The gateway is published on port `5010` (`APP_PORT`); `8080` is only the container's internal port.
 
 ---
 

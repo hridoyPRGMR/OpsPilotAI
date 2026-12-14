@@ -11,3 +11,6 @@ logs/
 .vs
 .vscode
 *.md
+
+# Python AI engine has its own image (built from ./ai-engine)
+ai-engine/

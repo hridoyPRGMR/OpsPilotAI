@@ -1,0 +1,103 @@
+# opspilot-ai-engine
+
+The intelligence layer of [OpsPilotAI](../README.md): a FastAPI microservice that turns a natural-language question into a safe, read-only PostgreSQL query.
+
+It owns **schema retrieval** and **LLM orchestration**. It does **not** authenticate end users, rate limit, or execute generated SQL. The OpsPilotAI .NET gateway handles those, and it is the only intended caller.
+
+```
+.NET gateway ──X-Engine-Key──▶ opspilot-ai-engine
+                               ├─ schema_catalog  information_schema → tables, FKs, inferred *_id links → semantic docs
+                               ├─ retrieval       embeddings (OpenAI-compatible) → pgvector (schema_embeddings) → top-K
+                               ├─ generation      prompt → LLM JSON output → validate → self-correct retry
+                               └─ sql_safety      single statement, SELECT/WITH only, write keywords blocked
+```
+
+## How generation works
+
+1. Embed the question and fetch the top-K most similar table documents from pgvector.
+2. Build a prompt with the rules and the retrieved schema.
+3. Ask the LLM for structured JSON (`response_format: json_schema`):
+   `sql_query`, `tables_used`, `confidence_score`, `clarification_needed`, `clarification_question`.
+4. Validate the draft (`SqlDraft`):
+   - SQL is stripped of fences and newlines, must be a single `SELECT`/`WITH`, and must not contain write keywords.
+   - `confidence_score < 0.70` must come with a clarification question.
+   - `tables_used` must be tables that were actually retrieved, so hallucinated tables are rejected.
+5. If the draft is rejected, send the model its answer plus the reason and retry (up to `LLM_MAX_ATTEMPTS`).
+6. Return SQL, or a clarification question with `sql: null`.
+
+## API
+
+All `/v1` routes require `X-Engine-Key`. JSON uses camelCase. Interactive docs are at `/docs`.
+
+| Method | Route | Description |
+|--------|-------|-------------|
+| `POST` | `/v1/sql/generate` | `{question, topK?}` → `{sql, tablesUsed, relevantTables, confidenceScore, clarificationNeeded, clarificationQuestion, attempts, model}` |
+| `POST` | `/v1/sql/prompt` | Preview the prompt and retrieved tables for a question |
+| `POST` | `/v1/schema/index` | Re-introspect the schema and atomically rebuild the embedding index |
+| `GET` | `/v1/schema/retrieve?query=&topK=` | Vector retrieval only |
+| `GET` | `/v1/schema/{tables,full,relationships,graph,semantic}` | Schema inspection (cached for `SCHEMA_CACHE_SECONDS`) |
+| `GET` | `/v1/schema/tables/{table}/columns` | Columns of one table |
+| `GET` | `/healthz` | Liveness (no auth) |
+| `GET` | `/readyz` | Readiness incl. database (no auth) |
+
+Errors use `{"error": "...", "stage": "SchemaRetrieval|Embedding|SqlGeneration|SqlValidation"}`:
+`422` = request can't be satisfied (no index, no valid SQL after retries), `502`/`504` = model server failed or timed out, `503` = database unavailable. The gateway maps `stage` onto its own `PipelineStage`.
+
+## Running
+
+In Docker, the engine is configured from the **root** `.env` via `docker-compose.yml`; `ai-engine/.env` is not used there (and is excluded from the image). The steps below are for running the engine directly:
+
+```bash
+# create .env here with ENGINE_API_KEY, DATABASE_URL and the LLM_* / EMBEDDING_* settings (table below)
+uv sync
+uv run opspilot-ai-engine   # http://127.0.0.1:8000  (HOST / PORT env vars override)
+```
+
+On Windows, use `uv run opspilot-ai-engine` rather than `fastapi dev`. psycopg's async driver needs a selector event loop, and the entry point sets one up.
+
+Docker: `docker build -t opspilot-ai-engine .`. The repository root `docker-compose.yml` builds and wires this image automatically.
+
+## Configuration
+
+Environment variables (or `ai-engine/.env` when run outside Docker). In Docker, `DATABASE_URL` and `DB_SCHEMA` are built from the root `.env`'s `TARGET_DB_*` values.
+
+| Variable | Default | Notes |
+|----------|---------|-------|
+| `ENGINE_API_KEY` | (required) | Shared secret with the gateway (`AiEngine:ApiKey`), min 16 chars |
+| `DATABASE_URL` | `postgresql://postgres:your-password@localhost:5432/yourdb` | Your database (needs pgvector): introspection + `schema_embeddings` index. URL or `host=... dbname=...` form |
+| `DB_SCHEMA` | `public` | Schema to introspect |
+| `LLM_BASE_URL` / `LLM_API_KEY` / `LLM_MODEL` | `http://localhost:8080/v1` / `local-dev-key` / `qwen2.5-coder` | Any OpenAI-compatible chat server |
+| `LLM_TEMPERATURE` / `LLM_MAX_TOKENS` | `0.0` / `512` | |
+| `LLM_TIMEOUT_SECONDS` / `LLM_MAX_ATTEMPTS` | `300` / `2` | Attempts include self-correction retries |
+| `LLM_REASONING_EFFORT` | (unset) | Sent only if set, e.g. `low` for Gemini 3+/4 or OpenAI reasoning models |
+| `EMBEDDING_BASE_URL` / `EMBEDDING_API_KEY` / `EMBEDDING_MODEL` | `http://localhost:8081/v1` / `local-dev-key` / `nomic-embed-text` | OpenAI-compatible `/embeddings` |
+| `EMBEDDING_DIMENSIONS` | `768` | Must match the model; defines the `vector(n)` column |
+| `EMBEDDING_BATCH_SIZE` | `16` | Inputs per embeddings request during indexing |
+| `RETRIEVAL_TOP_K` | `5` | Default tables per question |
+| `SCHEMA_CACHE_SECONDS` | `600` | Schema snapshot cache |
+| `MAX_RESULT_ROWS` | `100` | LIMIT the model is told to use |
+| `LOG_LEVEL` | `INFO` | |
+
+### Using a hosted API instead of local models
+
+Point the `LLM_*` and/or `EMBEDDING_*` settings at any OpenAI-compatible API, such as OpenAI, Azure OpenAI or OpenRouter. You can mix providers, for example a hosted LLM with local embeddings. Requirements and caveats:
+
+- **LLM**: the provider must support `response_format` with `json_schema` (structured outputs). The engine sends `temperature` and `max_tokens`. Reasoning-only models that reject those parameters won't work as-is.
+- **Embeddings**: set `EMBEDDING_DIMENSIONS` to the model's size (e.g. `1536` for `text-embedding-3-small`), then rebuild the index. The engine recreates the vector table automatically when the size changes.
+- **Data sent**: table and column names, types, comments and relationships, plus the user's question. Row data never leaves the database, because the engine doesn't execute SQL.
+- **Google Gemini**: base URL `https://generativelanguage.googleapis.com/v1beta/openai/` with your AI Studio key in `LLM_API_KEY` / `EMBEDDING_API_KEY`. Gemini 3+ models always reason, so set `LLM_REASONING_EFFORT=low` and raise `LLM_MAX_TOKENS` (e.g. `4096`). `gemini-embedding-2` returns 3072 dimensions (`EMBEDDING_DIMENSIONS=3072`). See the root `.env.example`. Free-tier keys have per-model quotas, and some models have none (`429`, `limit: 0`). Gemini can also return `503` under high demand, so keep `LLM_TIMEOUT_SECONDS` low (e.g. `20`) so a stuck call fails fast.
+- Hosted APIs are fast, so lower `LLM_TIMEOUT_SECONDS` (and `AiEngine:TimeoutSeconds` in the gateway) accordingly.
+
+> The index lives in a `schema_embeddings` table in your database (pgvector `vector(n)` column, cosine search with `<=>`). If the `vector` extension isn't enabled, the engine enables it when it can, or reports exactly what to do.
+>
+> The vector table holds one row per user table, so it uses exact search with no ANN index. That is fast at this size, and recall is always complete. If an older IVFFlat index from the previous .NET bootstrap exists, it is dropped on the next index rebuild, because it returned incomplete results on small tables.
+
+## Development
+
+```bash
+uv run pytest        # unit + API tests with fakes, no database or model server needed
+uv run ruff check .
+uv run ruff format .
+```
+
+The SQL keyword blocklist in `sql_safety.py` mirrors `SqlValidatorService` in the .NET gateway. Keep the two in sync.
