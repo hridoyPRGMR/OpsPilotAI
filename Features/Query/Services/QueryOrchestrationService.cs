@@ -21,11 +21,14 @@ public sealed class QueryOrchestrationService(
 {
     public async Task<TextToSqlResult> ExecuteAsync(
         string question,
+        IProgress<QueryProgress>? progress = null,
         CancellationToken cancellationToken = default)
     {
         logger.LogInformation("Pipeline start — question: {Question}", question);
 
         // Stage 1: SQL generation (AI engine)
+        progress?.Report(new QueryProgress(nameof(PipelineStage.SqlGeneration),
+            "Finding the relevant tables and writing the SQL…"));
         var generation = await aiEngine.GenerateSqlAsync(question, cancellationToken);
 
         logger.LogInformation(
@@ -54,6 +57,10 @@ public sealed class QueryOrchestrationService(
         logger.LogInformation("SQL generated: {Sql}", generatedSql);
 
         // Stage 2: Validation (never trust the upstream service blindly)
+        progress?.Report(new QueryProgress(nameof(PipelineStage.SqlValidation),
+            generation.RelevantTables.Count > 0
+                ? $"Checking the query is safe (tables: {string.Join(", ", generation.RelevantTables)})…"
+                : "Checking the query is safe…"));
         var (isValid, validationMessage) = sqlValidator.Validate(generatedSql);
 
         if (!isValid)
@@ -66,6 +73,8 @@ public sealed class QueryOrchestrationService(
         var safeSql = sqlValidator.EnsureLimit(generatedSql, executionOptions.Value.MaxRows);
 
         // Stage 3: Read-only execution
+        progress?.Report(new QueryProgress(nameof(PipelineStage.SqlExecution),
+            "Running it read-only against your database…"));
         var executionResult = await execution.ExecuteAsync(safeSql, cancellationToken);
 
         logger.LogInformation(

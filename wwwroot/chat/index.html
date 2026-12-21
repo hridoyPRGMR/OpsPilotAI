@@ -1,0 +1,365 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>OpsPilot AI · Chat</title>
+<style>
+  :root {
+    --bg: #f6f7f9; --card: #fff; --ink: #14181f; --muted: #647084; --line: #e3e7ee;
+    --accent: #3558d6; --accent-ink: #fff; --user: #e8edff;
+    --good: #12805c; --bad: #c0352b; --bad-bg: #fde9e7; --warn: #96660a; --warn-bg: #fdf3dc; --code: #f1f3f8;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #0f1218; --card: #171b24; --ink: #e8ebf2; --muted: #8b95a9; --line: #272d3a;
+      --accent: #7f9bff; --accent-ink: #0f1218; --user: #1f2a52;
+      --good: #4cc79b; --bad: #f08278; --bad-bg: #3b1a17; --warn: #e6b450; --warn-bg: #3a2d10; --code: #1d222d;
+    }
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; }
+  body { margin: 0; background: var(--bg); color: var(--ink);
+         font: 15px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  .app { display: flex; flex-direction: column; height: 100%; max-width: 860px; margin: 0 auto; }
+  header { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 14px 20px; }
+  .brand { display: flex; align-items: center; gap: 10px; font-weight: 650; }
+  .pill { font-size: 12px; font-weight: 500; padding: 2px 9px; border-radius: 999px; background: var(--code); color: var(--muted); }
+  .pill.ok { color: var(--good); } .pill.warn { background: var(--warn-bg); color: var(--warn); }
+  .pill.down { background: var(--bad-bg); color: var(--bad); }
+  .ghost { border: 1px solid var(--line); background: var(--card); color: var(--ink); border-radius: 8px;
+           padding: 5px 11px; font: inherit; font-size: 13px; cursor: pointer; }
+  .ghost:hover { border-color: var(--accent); }
+  #log { flex: 1; overflow-y: auto; padding: 8px 20px 20px; scroll-behavior: smooth; }
+  .row { display: flex; margin: 14px 0; }
+  .row.user { justify-content: flex-end; }
+  .bubble { max-width: 100%; }
+  .user .bubble { max-width: 80%; background: var(--user); padding: 8px 14px; border-radius: 16px 16px 4px 16px; white-space: pre-wrap; }
+  .bot .bubble { width: 100%; }
+  .status { color: var(--muted); display: flex; align-items: center; gap: 9px; }
+  .spin { width: 14px; height: 14px; border: 2px solid var(--line); border-top-color: var(--accent);
+          border-radius: 50%; animation: spin .8s linear infinite; flex: none; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  @media (prefers-reduced-motion: reduce) { .spin { animation-duration: 3s; } #log { scroll-behavior: auto; } }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; overflow: hidden; }
+  .meta { color: var(--muted); font-size: 13px; margin: 0 0 6px; }
+  .tablewrap { max-height: 380px; overflow: auto; }
+  table { border-collapse: collapse; width: 100%; font-size: 13.5px; }
+  th, td { text-align: left; padding: 6px 12px; border-bottom: 1px solid var(--line); white-space: nowrap;
+           max-width: 340px; overflow: hidden; text-overflow: ellipsis; }
+  th { position: sticky; top: 0; background: var(--card); color: var(--muted); font-weight: 600; font-size: 12px; z-index: 1; }
+  td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
+  td .null { color: var(--muted); font-style: italic; }
+  tr:last-child td { border-bottom: 0; }
+  .big { padding: 14px 18px; }
+  .big .v { font-size: 34px; font-weight: 650; font-variant-numeric: tabular-nums; line-height: 1.2; }
+  .big .k { color: var(--muted); font-size: 13px; }
+  .actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: flex-start; margin-top: 8px; }
+  details { flex: 1 1 100%; }
+  summary { cursor: pointer; color: var(--muted); font-size: 13px; width: max-content; }
+  pre { margin: 6px 0 0; padding: 10px 12px; background: var(--code); border-radius: 8px; overflow-x: auto;
+        white-space: pre-wrap; word-break: break-word; font: 12.5px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+  .note { border-left: 3px solid var(--accent); padding: 4px 0 4px 12px; }
+  .note small { display: block; color: var(--muted); margin-top: 4px; }
+  .err { background: var(--bad-bg); color: var(--bad); border-radius: 10px; padding: 10px 14px; }
+  .empty { text-align: center; color: var(--muted); padding: 12vh 12px 0; }
+  .empty h1 { color: var(--ink); font-size: 24px; margin: 0 0 6px; }
+  .chips { display: flex; flex-wrap: wrap; gap: 8px; justify-content: center; margin-top: 18px; }
+  .chip { border: 1px solid var(--line); background: var(--card); color: var(--ink); border-radius: 999px;
+          padding: 6px 14px; font: inherit; font-size: 13.5px; cursor: pointer; }
+  .chip:hover { border-color: var(--accent); }
+  #composer { display: flex; gap: 10px; align-items: flex-end; padding: 12px 20px 8px; }
+  #input { flex: 1; resize: none; max-height: 180px; border: 1px solid var(--line); background: var(--card); color: var(--ink);
+           border-radius: 14px; padding: 11px 14px; font: inherit; line-height: 1.4; }
+  #input:focus, .ghost:focus-visible, .chip:focus-visible, #send:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+  #send { border: 0; border-radius: 12px; background: var(--accent); color: var(--accent-ink); padding: 11px 18px;
+          font: inherit; font-weight: 600; cursor: pointer; min-width: 74px; }
+  #send:disabled { opacity: .5; cursor: default; }
+  #send.stop { background: var(--bad); color: #fff; }
+  .hint { text-align: center; color: var(--muted); font-size: 12px; padding: 0 20px 12px; }
+  dialog { border: 1px solid var(--line); border-radius: 14px; background: var(--card); color: var(--ink); padding: 22px; max-width: 420px; width: calc(100% - 32px); }
+  dialog::backdrop { background: rgba(0,0,0,.45); }
+  dialog h2 { margin: 0 0 6px; font-size: 18px; }
+  dialog p { margin: 0 0 12px; color: var(--muted); font-size: 13.5px; }
+  dialog input { width: 100%; border: 1px solid var(--line); background: var(--bg); color: var(--ink); border-radius: 10px; padding: 10px 12px; font: inherit; }
+  dialog .bar { display: flex; justify-content: flex-end; gap: 8px; margin-top: 14px; }
+  #key-err { color: var(--bad); font-size: 13px; min-height: 1.3em; margin: 8px 0 0; }
+</style>
+</head>
+<body>
+<div class="app">
+  <header>
+    <div class="brand">OpsPilot AI <span id="health" class="pill" title="Gateway and AI engine status">checking…</span></div>
+    <div>
+      <button class="ghost" id="clear-btn" type="button">New chat</button>
+      <button class="ghost" id="key-btn" type="button">API key</button>
+    </div>
+  </header>
+
+  <main id="log" aria-live="polite" aria-label="Conversation"></main>
+
+  <form id="composer" autocomplete="off">
+    <textarea id="input" rows="1" maxlength="2000" placeholder="Ask a question about your data…" aria-label="Your question"></textarea>
+    <button id="send" type="submit">Send</button>
+  </form>
+  <div class="hint">Enter to send · Shift+Enter for a new line · answers come from read-only queries</div>
+</div>
+
+<dialog id="key-dialog">
+  <form method="dialog" id="key-form">
+    <h2>Connect</h2>
+    <p>Enter the API key configured for this server. It is kept in this tab only (session storage) and sent as the
+       <code>X-Api-Key</code> header. It is cleared when you close the tab.</p>
+    <input id="key-input" type="password" autocomplete="off" spellcheck="false" placeholder="API key" aria-label="API key">
+    <p id="key-err" role="alert"></p>
+    <div class="bar"><button class="ghost" type="button" id="key-cancel">Cancel</button>
+      <button class="ghost" type="submit" id="key-ok" style="background:var(--accent);color:var(--accent-ink);border-color:transparent">Connect</button></div>
+  </form>
+</dialog>
+
+<script>
+"use strict";
+const KEY_STORE = "opspilot.apiKey";
+const state = { key: sessionStorage.getItem(KEY_STORE) || "", running: false, abort: null, tables: [], tablesState: "idle" };
+const $ = id => document.getElementById(id);
+const log = $("log"), input = $("input"), send = $("send");
+
+function h(tag, attrs, ...kids) {
+  const node = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (k === "class") node.className = v;
+    else if (k.startsWith("on")) node.addEventListener(k.slice(2), v);
+    else node.setAttribute(k, v);
+  }
+  for (const kid of kids.flat()) if (kid != null && kid !== false) node.append(kid.nodeType ? kid : document.createTextNode(String(kid)));
+  return node;
+}
+
+// ── scrolling / layout ────────────────────────────────────────────────────────
+const nearBottom = () => log.scrollHeight - log.scrollTop - log.clientHeight < 140;
+function stick(fn) { const was = nearBottom(); fn(); if (was) log.scrollTop = log.scrollHeight; }
+function autosize() {
+  input.style.height = "auto";
+  // scrollHeight excludes the border but the box is border-box: add it back, or a 1-line box scrolls.
+  const full = input.scrollHeight + (input.offsetHeight - input.clientHeight);
+  input.style.height = Math.min(full, 180) + "px";
+  input.style.overflowY = full > 180 ? "auto" : "hidden";
+}
+
+// ── health pill (anonymous endpoint) ──────────────────────────────────────────
+async function checkHealth() {
+  const pill = $("health");
+  try {
+    const text = (await (await fetch("/healthz", { cache: "no-store" })).text()).trim();
+    if (text === "Healthy") { pill.textContent = "connected"; pill.className = "pill ok"; }
+    else if (text === "Degraded") { pill.textContent = "AI engine unreachable"; pill.className = "pill warn"; }
+    else { pill.textContent = "database unreachable"; pill.className = "pill down"; }
+  } catch { pill.textContent = "server unreachable"; pill.className = "pill down"; }
+}
+
+// ── API key dialog ────────────────────────────────────────────────────────────
+const dialog = $("key-dialog");
+function askKey(message) {
+  $("key-err").textContent = message || "";
+  $("key-input").value = "";
+  if (!dialog.open) dialog.showModal();
+  $("key-input").focus();
+}
+$("key-btn").addEventListener("click", () => askKey());
+$("key-cancel").addEventListener("click", () => dialog.close());
+$("key-form").addEventListener("submit", async e => {
+  e.preventDefault();
+  const candidate = $("key-input").value.trim();
+  if (!candidate) return;
+  $("key-ok").disabled = true; $("key-err").textContent = "Checking…";
+  const ctrl = new AbortController(), timer = setTimeout(() => ctrl.abort(), 8000);
+  try {
+    // /api/session only checks the key: it never waits on the AI engine or the database.
+    const res = await fetch("/api/session", { headers: { "X-Api-Key": candidate }, signal: ctrl.signal });
+    if (res.status === 401) { $("key-err").textContent = "That key was not accepted."; return; }
+    if (!res.ok) { $("key-err").textContent = `The server answered ${res.status}. Try again.`; return; }
+    state.key = candidate; sessionStorage.setItem(KEY_STORE, candidate);
+    $("key-err").textContent = ""; dialog.close(); input.focus();
+    loadTables();                                   // in the background: the UI is usable immediately
+  } catch (e) { $("key-err").textContent = e.name === "AbortError" ? "The server did not answer in time." : "Could not reach the server."; }
+  finally { clearTimeout(timer); $("key-ok").disabled = false; }
+});
+
+// Table names only feed the example chips, so a slow or broken engine/database must never block the UI.
+async function loadTables() {
+  state.tables = []; state.tablesState = "loading"; renderEmpty();
+  const ctrl = new AbortController(), timer = setTimeout(() => ctrl.abort(), 8000);
+  try {
+    const res = await fetch("/schema/tables", { headers: { "X-Api-Key": state.key }, signal: ctrl.signal });
+    state.tables = res.ok ? await res.json() : [];
+    state.tablesState = res.ok ? "ok" : "failed";
+  } catch { state.tablesState = "failed"; }
+  finally { clearTimeout(timer); }
+  renderEmpty();
+}
+
+// ── rendering ─────────────────────────────────────────────────────────────────
+function renderEmpty() {
+  if (log.querySelector(".row")) return;
+  log.replaceChildren();
+  const chips = state.tables.slice(0, 3).map(t =>
+    h("button", { class: "chip", type: "button", onclick: () => submit(`How many rows are in the ${t} table?`) }, `How many rows are in ${t}?`));
+  log.append(h("div", { class: "empty", id: "empty" },
+    h("h1", {}, "Ask your database"),
+    h("div", {}, !state.key ? "Enter your API key to begin."
+      : state.tablesState === "loading" ? "Loading your tables…"
+      : state.tables.length ? `Connected to ${state.tables.length} tables. Ask in plain English.`
+      : "Couldn't load the table list: the database or the AI engine may be unreachable (see the status above). You can still try a question."),
+    chips.length ? h("div", { class: "chips" }, chips) : null));
+}
+function addUser(text) {
+  $("empty")?.remove();
+  const row = h("div", { class: "row user" }, h("div", { class: "bubble" }, text));
+  stick(() => log.append(row));
+}
+function addBot() {
+  const body = h("div", { class: "bubble" });
+  const row = h("div", { class: "row bot" }, body);
+  stick(() => log.append(row));
+  const set = (...nodes) => stick(() => body.replaceChildren(...nodes.flat().filter(Boolean)));
+  return {
+    status: msg => set(h("div", { class: "status" }, h("span", { class: "spin" }), h("span", {}, msg))),
+    stopped: () => set(h("div", { class: "meta" }, "Stopped.")),
+    error: (err, question) => set(h("div", { class: "err", role: "alert" }, err.message),
+      question ? h("div", { class: "actions" }, h("button", { class: "ghost", type: "button", onclick: () => submit(question) }, "Try again")) : null),
+    result(res, question) {
+      if (res.clarificationNeeded) {
+        input.value = question + " "; autosize(); input.focus();
+        input.setSelectionRange(input.value.length, input.value.length);
+        return set(h("div", { class: "note" }, res.clarificationQuestion || "Could you add more detail?",
+          h("small", {}, "I put your question back in the box: add the missing detail and send it again.")));
+      }
+      if (!res.success) return set(h("div", { class: "err" }, "No answer was produced for that question."));
+      set(renderAnswer(res));
+    },
+  };
+}
+
+const isNum = v => typeof v === "number";
+function cell(v) {
+  if (v === null || v === undefined) return h("span", { class: "null" }, "null");
+  if (typeof v === "object") return JSON.stringify(v);
+  return String(v);
+}
+function renderAnswer(res) {
+  const rows = res.results || [], cols = rows.length ? Object.keys(rows[0]) : [];
+  const parts = [];
+  parts.push(h("p", { class: "meta" }, `${res.rowCount} ${res.rowCount === 1 ? "row" : "rows"} · ${res.executionTimeMs} ms`));
+  if (!rows.length) parts.push(h("div", { class: "card big" }, h("div", { class: "k" }, "No rows matched.")));
+  else if (rows.length === 1 && cols.length === 1)
+    parts.push(h("div", { class: "card big" }, h("div", { class: "v" }, cell(rows[0][cols[0]])), h("div", { class: "k" }, cols[0])));
+  else parts.push(h("div", { class: "card tablewrap" }, h("table", {},
+    h("thead", {}, h("tr", {}, cols.map(c => h("th", { class: isNum(rows[0][c]) ? "num" : "" }, c)))),
+    h("tbody", {}, rows.map(r => h("tr", {}, cols.map(c => h("td", { class: isNum(r[c]) ? "num" : "", title: typeof r[c] === "string" ? r[c] : "" }, cell(r[c])))))))));
+
+  const copy = h("button", { class: "ghost", type: "button" }, "Copy SQL");
+  copy.addEventListener("click", async () => { await navigator.clipboard?.writeText(res.sql); copy.textContent = "Copied"; setTimeout(() => copy.textContent = "Copy SQL", 1500); });
+  const actions = [h("details", {}, h("summary", {}, "Show SQL"), h("pre", {}, res.sql), h("div", { class: "actions" }, copy))];
+  if (rows.length) actions.push(h("button", { class: "ghost", type: "button", onclick: () => downloadCsv(cols, rows) }, "Download CSV"));
+  parts.push(h("div", { class: "actions" }, actions));
+  return parts;
+}
+function downloadCsv(cols, rows) {
+  // A leading = + - @ makes spreadsheets treat a cell as a formula: neutralise it.
+  const esc = v => { let s = v == null ? "" : typeof v === "object" ? JSON.stringify(v) : String(v);
+    if (/^[=+\-@\t\r]/.test(s) && Number.isNaN(Number(s))) s = "'" + s;
+    return /[",\n\r]/.test(s) ? `"${s.replaceAll('"', '""')}"` : s; };
+  const csv = [cols.map(esc).join(","), ...rows.map(r => cols.map(c => esc(r[c])).join(","))].join("\r\n");
+  const a = h("a", { href: URL.createObjectURL(new Blob(["\ufeff" + csv], { type: "text/csv" })), download: "result.csv" });
+  document.body.append(a); a.click(); a.remove(); URL.revokeObjectURL(a.href);
+}
+
+// ── talking to the gateway ────────────────────────────────────────────────────
+async function* sseEvents(response) {
+  const reader = response.body.getReader(), decoder = new TextDecoder();
+  let buf = "";
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) return;
+    buf += decoder.decode(value, { stream: true }).replace(/\r\n/g, "\n");
+    let end;
+    while ((end = buf.indexOf("\n\n")) !== -1) {
+      const block = buf.slice(0, end); buf = buf.slice(end + 2);
+      let name = "message"; const data = [];
+      for (const line of block.split("\n")) {
+        if (line.startsWith(":")) continue;                       // keep-alive comment
+        if (line.startsWith("event:")) name = line.slice(6).trim();
+        else if (line.startsWith("data:")) data.push(line.slice(5).trimStart());
+      }
+      if (data.length) yield { name, data: JSON.parse(data.join("\n")) };
+    }
+  }
+}
+async function httpError(res) {
+  if (res.status === 401) return { status: 401, message: "Your API key was not accepted." };
+  if (res.status === 429) {
+    const wait = res.headers.get("Retry-After");
+    return { status: 429, message: `Too many questions at once. Try again${wait ? ` in ${wait}s` : " shortly"}.` };
+  }
+  try {
+    const body = await res.json();
+    const first = body.errors && Object.values(body.errors).flat()[0];
+    return { status: res.status, message: first || body.message || body.title || `Request failed (${res.status}).` };
+  } catch { return { status: res.status, message: `Request failed (${res.status}).` }; }
+}
+
+async function ask(question) {
+  addUser(question);
+  const bot = addBot();
+  bot.status("Sending…");
+  const ctrl = new AbortController();
+  state.abort = ctrl; setRunning(true);
+  try {
+    const res = await fetch("/api/query/stream", {
+      method: "POST", signal: ctrl.signal,
+      headers: { "Content-Type": "application/json", Accept: "text/event-stream", "X-Api-Key": state.key },
+      body: JSON.stringify({ question }),
+    });
+    if (!res.ok) throw Object.assign(new Error(), await httpError(res));
+    let finished = false;
+    for await (const evt of sseEvents(res)) {
+      if (evt.name === "status") bot.status(evt.data.message);
+      else if (evt.name === "result") { finished = true; bot.result(evt.data, question); }
+      else if (evt.name === "error") { finished = true; bot.error({ message: evt.data.message }, question); }
+    }
+    if (!finished) bot.error({ message: "The connection closed before an answer arrived." }, question);
+  } catch (e) {
+    if (e.name === "AbortError") bot.stopped();
+    else {
+      bot.error({ message: e.message || "Could not reach the server." }, e.status === 401 ? null : question);
+      if (e.status === 401) askKey("Your API key was not accepted. Enter it again.");
+    }
+  } finally { state.abort = null; setRunning(false); checkHealth(); input.focus(); }
+}
+
+function setRunning(on) {
+  state.running = on;
+  send.textContent = on ? "Stop" : "Send";
+  send.classList.toggle("stop", on);
+}
+function submit(text) {
+  text = text.trim();
+  if (state.running || text.length < 3) return;
+  if (!state.key) return askKey();
+  input.value = ""; autosize();
+  ask(text);
+}
+
+// ── wiring ────────────────────────────────────────────────────────────────────
+$("composer").addEventListener("submit", e => { e.preventDefault(); state.running ? state.abort?.abort() : submit(input.value); });
+input.addEventListener("input", autosize);
+input.addEventListener("keydown", e => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); if (!state.running) submit(input.value); } });
+$("clear-btn").addEventListener("click", () => { if (state.running) state.abort?.abort(); log.replaceChildren(); renderEmpty(); });
+
+(async function init() {
+  renderEmpty(); checkHealth(); setInterval(checkHealth, 60000);
+  if (state.key) loadTables(); else askKey();
+})();
+</script>
+</body>
+</html>

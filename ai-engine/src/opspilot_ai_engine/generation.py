@@ -1,8 +1,17 @@
 """Prompt construction + LLM orchestration for text-to-SQL."""
 
 import logging
+from dataclasses import dataclass, field
+from typing import Any
 
-from openai import APITimeoutError, AsyncOpenAI, OpenAIError
+from openai import (
+    APIConnectionError,
+    APITimeoutError,
+    AsyncOpenAI,
+    InternalServerError,
+    OpenAIError,
+    RateLimitError,
+)
 from pydantic import ValidationError
 
 from opspilot_ai_engine.contracts import (
@@ -47,6 +56,27 @@ def build_messages(
     ]
 
 
+MODEL_BUSY_MESSAGE = "The AI model is busy or unreachable right now. Please try again in a moment."
+
+
+@dataclass(frozen=True)
+class LlmEndpoint:
+    """One chat model the generator can call: a client, a model name and provider-specific params."""
+
+    client: AsyncOpenAI
+    model: str
+    extra: dict[str, Any] = field(default_factory=dict)
+
+
+class _ModelUnavailable(Exception):
+    """The model could not serve the request at all (overloaded, rate limited, unreachable,
+    timed out). Unlike a bad answer, this is a reason to try the fallback model."""
+
+    def __init__(self, error: EngineError) -> None:
+        super().__init__(error.message)
+        self.error = error
+
+
 def _validation_message(err: ValidationError) -> str:
     first = err.errors()[0]
     return str(first.get("msg", "invalid response")).removeprefix("Value error, ")
@@ -65,16 +95,24 @@ class SqlGenerator:
         max_rows: int,
         reasoning_effort: str | None = None,
         default_top_k: int,
+        fallback_llm: AsyncOpenAI | None = None,
+        fallback_model: str | None = None,
     ) -> None:
         self._retriever = retriever
-        self._llm = llm
         self._model = model
         self._temperature = temperature
         self._max_tokens = max_tokens
         self._max_attempts = max_attempts
-        # Only sent when configured: local servers (llama.cpp, Ollama) don't know it, while
-        # always-thinking hosted models (Gemini 3+/4, OpenAI o-series) benefit from "low".
-        self._extra = {"reasoning_effort": reasoning_effort} if reasoning_effort else {}
+        # reasoning_effort is only sent when configured: local servers (llama.cpp, Ollama) don't
+        # know it, while always-thinking hosted models (Gemini 3+/4, OpenAI o-series) benefit
+        # from "low". It is provider-specific, so it is never sent to the fallback.
+        self._endpoints = [
+            LlmEndpoint(
+                llm, model, {"reasoning_effort": reasoning_effort} if reasoning_effort else {}
+            )
+        ]
+        if fallback_llm is not None and fallback_model:
+            self._endpoints.append(LlmEndpoint(fallback_llm, fallback_model))
         self._max_rows = max_rows
         self._default_top_k = default_top_k
 
@@ -97,10 +135,10 @@ class SqlGenerator:
             relevant_tables=[m.table_name for m in matches],
         )
 
-    async def _complete(self, messages: list[dict[str, str]]) -> str:
+    async def _call(self, endpoint: LlmEndpoint, messages: list[dict[str, str]]) -> str:
         try:
-            completion = await self._llm.chat.completions.create(
-                model=self._model,
+            completion = await endpoint.client.chat.completions.create(
+                model=endpoint.model,
                 messages=messages,  # type: ignore[arg-type]
                 temperature=self._temperature,
                 max_tokens=self._max_tokens,
@@ -112,10 +150,18 @@ class SqlGenerator:
                         "schema": SQL_DRAFT_JSON_SCHEMA,
                     },
                 },
-                **self._extra,  # type: ignore[arg-type]
+                **endpoint.extra,  # type: ignore[arg-type]
             )
         except APITimeoutError as exc:
-            raise EngineError(Stage.SQL_GENERATION, "The LLM server timed out.", 504) from exc
+            timed_out = EngineError(Stage.SQL_GENERATION, "The LLM server timed out.", 504)
+            raise _ModelUnavailable(timed_out) from exc
+        except (RateLimitError, InternalServerError, APIConnectionError) as exc:
+            # 429 / 5xx / connection refused: the provider is overloaded or down, not the
+            # request's fault. The full provider message stays in the log, not in the response.
+            log.warning("Model %s unavailable: %s", endpoint.model, exc)
+            raise _ModelUnavailable(
+                EngineError(Stage.SQL_GENERATION, MODEL_BUSY_MESSAGE, 503)
+            ) from exc
         except OpenAIError as exc:
             raise EngineError(Stage.SQL_GENERATION, f"LLM request failed: {exc}", 502) from exc
 
@@ -124,14 +170,38 @@ class SqlGenerator:
             raise EngineError(Stage.SQL_GENERATION, "The model refused to answer.", 502)
         return choice.message.content or ""
 
+    async def _complete(
+        self, messages: list[dict[str, str]], start: int = 0
+    ) -> tuple[str, str, int]:
+        """Ask the first usable model, falling back to the next only if it is unavailable.
+
+        Returns (content, model_used, endpoint_index). The caller passes the index back as
+        ``start`` so the self-correction retries stay on the model that is actually answering.
+        """
+        for index in range(start, len(self._endpoints)):
+            endpoint = self._endpoints[index]
+            try:
+                return await self._call(endpoint, messages), endpoint.model, index
+            except _ModelUnavailable as unavailable:
+                if index == len(self._endpoints) - 1:
+                    raise unavailable.error from unavailable
+                log.warning(
+                    "Model %s is unavailable; falling back to %s.",
+                    endpoint.model,
+                    self._endpoints[index + 1].model,
+                )
+        raise AssertionError("unreachable: at least one endpoint is always configured")
+
     async def generate(self, question: str, top_k: int | None) -> GenerateSqlResponse:
         matches = await self._relevant_schema(question, top_k)
         known_tables = {m.table_name.lower(): m.table_name for m in matches}
         messages = build_messages(question, matches, self._max_rows)
         last_error = "no attempts made"
+        endpoint_index = 0
+        used_model = self._model
 
         for attempt in range(1, self._max_attempts + 1):
-            content = await self._complete(messages)
+            content, used_model, endpoint_index = await self._complete(messages, endpoint_index)
             try:
                 draft = SqlDraft.model_validate_json(content)
                 unknown = [t for t in draft.tables_used if t.lower() not in known_tables]
@@ -170,7 +240,7 @@ class SqlGenerator:
                 clarification_needed=draft.clarification_needed,
                 clarification_question=draft.clarification_question,
                 attempts=attempt,
-                model=self._model,
+                model=used_model,
             )
 
         raise EngineError(

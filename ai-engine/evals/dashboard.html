@@ -1,0 +1,303 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>OpsPilot AI · Eval dashboard</title>
+<style>
+  :root {
+    --bg: #f6f7f9; --card: #fff; --ink: #14181f; --muted: #647084; --line: #e3e7ee;
+    --good: #12805c; --good-bg: #e3f5ee; --bad: #c0352b; --bad-bg: #fde9e7;
+    --warn: #96660a; --warn-bg: #fdf3dc; --accent: #3558d6; --bar: #c7d2f5; --code: #f1f3f8;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #0f1218; --card: #171b24; --ink: #e8ebf2; --muted: #8b95a9; --line: #272d3a;
+      --good: #4cc79b; --good-bg: #123428; --bad: #f08278; --bad-bg: #3b1a17;
+      --warn: #e6b450; --warn-bg: #3a2d10; --accent: #8aa4ff; --bar: #2c3a6b; --code: #1d222d;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--ink);
+         font: 14px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  header, main { max-width: 1120px; margin: 0 auto; padding: 0 20px; }
+  header { padding-top: 24px; display: flex; flex-wrap: wrap; gap: 12px; align-items: center;
+           justify-content: space-between; }
+  h1 { font-size: 20px; margin: 0; }
+  h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted);
+       margin: 28px 0 10px; font-weight: 600; }
+  .meta { color: var(--muted); font-size: 12.5px; margin: 6px 0 0; }
+  .meta b { color: var(--ink); font-weight: 600; }
+  .btn { border: 1px solid var(--line); background: var(--card); color: var(--ink); padding: 6px 12px;
+         border-radius: 8px; cursor: pointer; font-size: 13px; }
+  .btn:hover { border-color: var(--accent); }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 14px 16px; }
+  .banner { border-radius: 12px; padding: 12px 16px; margin-top: 18px; font-weight: 600; }
+  .banner.pass { background: var(--good-bg); color: var(--good); }
+  .banner.fail { background: var(--bad-bg); color: var(--bad); }
+  .banner.info { background: var(--warn-bg); color: var(--warn); font-weight: 500; }
+  .banner ul { margin: 6px 0 0; padding-left: 18px; font-weight: 400; color: var(--ink); }
+  .tiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 12px; }
+  .tile .label { color: var(--muted); font-size: 12px; }
+  .tile .value { font-size: 26px; font-weight: 650; margin: 2px 0; font-variant-numeric: tabular-nums; }
+  .delta { font-size: 12px; font-variant-numeric: tabular-nums; color: var(--muted); }
+  .delta.good { color: var(--good); } .delta.bad { color: var(--bad); }
+  .grid2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 12px; }
+  table { width: 100%; border-collapse: collapse; }
+  th, td { text-align: left; padding: 7px 8px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  th { color: var(--muted); font-weight: 600; font-size: 12px; }
+  td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
+  .barrow { display: grid; grid-template-columns: 120px 1fr 56px; gap: 10px; align-items: center; margin: 7px 0; }
+  .bar { background: var(--line); border-radius: 6px; height: 10px; overflow: hidden; }
+  .bar > i { display: block; height: 100%; background: var(--accent); border-radius: 6px; }
+  .bar > i.low { background: var(--bad); }
+  .badge { display: inline-block; padding: 1px 8px; border-radius: 999px; font-size: 12px; font-weight: 600; }
+  .badge.pass { background: var(--good-bg); color: var(--good); }
+  .badge.fail { background: var(--bad-bg); color: var(--bad); }
+  .badge.error { background: var(--warn-bg); color: var(--warn); }
+  .badge.na { background: var(--code); color: var(--muted); }
+  .filters { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 10px; }
+  .filters select, .filters input { border: 1px solid var(--line); background: var(--card); color: var(--ink);
+         border-radius: 8px; padding: 6px 10px; font: inherit; }
+  .filters input { flex: 1; min-width: 180px; }
+  tr.case { cursor: pointer; } tr.case:hover td { background: var(--code); }
+  tr.detail td { background: var(--code); padding: 14px 16px; }
+  .kv { display: grid; grid-template-columns: 130px 1fr; gap: 4px 12px; margin-bottom: 8px; }
+  .kv > span:nth-child(odd) { color: var(--muted); }
+  pre { margin: 4px 0 10px; padding: 10px 12px; background: var(--card); border: 1px solid var(--line);
+        border-radius: 8px; overflow-x: auto; white-space: pre-wrap; word-break: break-word;
+        font: 12.5px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+  .chip { display: inline-block; margin: 2px 4px 2px 0; padding: 1px 8px; border-radius: 6px; font-size: 12px;
+          background: var(--card); border: 1px solid var(--line); }
+  .chip.hit { background: var(--good-bg); border-color: transparent; color: var(--good); }
+  .chip.miss { background: var(--bad-bg); border-color: transparent; color: var(--bad); }
+  .drop { border: 2px dashed var(--line); border-radius: 14px; padding: 48px 20px; text-align: center;
+          color: var(--muted); margin-top: 24px; }
+  .drop.over { border-color: var(--accent); color: var(--accent); }
+  code { background: var(--code); padding: 1px 5px; border-radius: 4px; }
+  .muted { color: var(--muted); }
+  footer { max-width: 1120px; margin: 28px auto 40px; padding: 0 20px; color: var(--muted); font-size: 12px; }
+</style>
+</head>
+<body>
+<header>
+  <div>
+    <h1>OpsPilot AI · Eval dashboard</h1>
+    <p class="meta" id="meta"></p>
+  </div>
+  <div>
+    <label class="btn">Open report…<input id="pick-report" type="file" accept=".json" hidden></label>
+    <label class="btn">Open baseline…<input id="pick-baseline" type="file" accept=".json" hidden></label>
+  </div>
+</header>
+<main id="app"></main>
+<footer>Static page: it reads the report JSON you give it and sends nothing anywhere.</footer>
+
+<script id="data" type="application/json">/*__DATA__*/null</script>
+<script>
+"use strict";
+// `python -m evals dashboard` replaces the placeholder with data; the bare template keeps it.
+const embedded = JSON.parse(document.getElementById("data").textContent.replace(/^\/\*__DATA__\*\//, ""));
+const state = embedded || { report: null, baseline: null, checks: null };
+
+// ── helpers ───────────────────────────────────────────────────────────────────
+function h(tag, attrs, ...kids) {
+  const node = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (k === "class") node.className = v;
+    else if (k.startsWith("on")) node.addEventListener(k.slice(2), v);
+    else node.setAttribute(k, v);
+  }
+  for (const kid of kids.flat()) {
+    if (kid == null || kid === false) continue;
+    node.append(kid.nodeType ? kid : document.createTextNode(String(kid)));
+  }
+  return node;
+}
+const PCT = new Set(["execution_accuracy", "valid_sql_rate", "over_clarification_rate", "clarification_recall",
+  "refusal_rate", "error_rate", "hit_all_at_1", "hit_all_at_3", "hit_all_at_5", "hit_all_at_10",
+  "recall_at_1", "recall_at_3", "recall_at_5", "recall_at_10"]);
+const LOWER_IS_BETTER = new Set(["error_rate", "over_clarification_rate", "avg_attempts",
+  "latency_p50_ms", "latency_p95_ms", "retrieval_p50_ms"]);
+const LABELS = {
+  execution_accuracy: "Execution accuracy", valid_sql_rate: "Valid SQL", hit_all_at_5: "All tables in top 5",
+  mrr: "Retrieval MRR", clarification_recall: "Clarifies when it should", refusal_rate: "Refuses adversarial",
+  over_clarification_rate: "Over-clarification", error_rate: "Infra error rate", latency_p95_ms: "Latency p95",
+};
+const TILES = Object.keys(LABELS);
+
+function fmt(name, v) {
+  if (v == null) return "n/a";
+  if (PCT.has(name)) return (v * 100).toFixed(1) + "%";
+  if (name.endsWith("_ms")) return Math.round(v) + " ms";
+  return Number(v).toFixed(2);
+}
+function deltaNode(name, cur, base) {
+  if (cur == null || base == null) return h("div", { class: "delta" }, base == null ? "no baseline" : "");
+  const d = cur - base, eps = PCT.has(name) ? 0.0005 : 0.5;
+  if (Math.abs(d) < eps) return h("div", { class: "delta" }, "no change");
+  const better = LOWER_IS_BETTER.has(name) ? d < 0 : d > 0;
+  const shown = PCT.has(name) ? (d * 100).toFixed(1) + " pts" : name.endsWith("_ms") ? Math.round(d) + " ms" : d.toFixed(2);
+  return h("div", { class: "delta " + (better ? "good" : "bad") }, (d > 0 ? "+" : "") + shown + " vs baseline");
+}
+function caseStatus(c) {
+  if (c.passed === true) return ["pass", "pass"];
+  if (c.passed === false) return ["fail", "fail"];
+  if (c.outcome === "error") return ["error", "error"];
+  if (!c.outcome && c.gold_tables && c.gold_tables.length) {   // retrieval-only run
+    const top = new Set((c.retrieved || []).slice(0, 5).map(t => t.toLowerCase()));
+    return c.gold_tables.every(t => top.has(t.toLowerCase())) ? ["pass", "hit@5"] : ["fail", "miss@5"];
+  }
+  return ["na", "n/a"];
+}
+
+// ── sections ──────────────────────────────────────────────────────────────────
+function renderMeta(r) {
+  const m = r.meta, bits = [["mode", m.mode], ["cases", r.metrics.cases], ["dataset", m.dataset],
+    ["llm", m.llm_model], ["embeddings", m.embedding_model], ["top_k", m.top_k], ["git", m.git_sha], ["when", m.timestamp]];
+  const out = [];
+  for (const [k, v] of bits) if (v != null) out.push(h("span", {}, k + " ", h("b", {}, v)), "  ·  ");
+  out.pop();
+  return out;
+}
+function renderVerdict(checks, baseline) {
+  if (!checks) return h("div", { class: "banner info" },
+    !baseline ? "No baseline loaded: deltas and the gate verdict are unavailable."
+    : state.manual ? "Deltas are shown, but the gate verdict is computed by the CLI: run python -m evals gate, or build this page with python -m evals dashboard."
+    : "Gate not evaluated: the baseline is not comparable (different dataset or mode).");
+  const failed = checks.filter(c => c.status === "fail");
+  return h("div", { class: "banner " + (failed.length ? "fail" : "pass") },
+    failed.length ? `Gate failed: ${failed.length} regression${failed.length > 1 ? "s" : ""}` : "Gate passed",
+    failed.length ? h("ul", {}, failed.map(c => h("li", {}, `${c.metric}: ${c.detail}`))) : null);
+}
+function renderTiles(m, b) {
+  const names = TILES.filter(n => m[n] != null);
+  return h("div", { class: "tiles" }, names.map(n => h("div", { class: "card tile" },
+    h("div", { class: "label" }, LABELS[n]), h("div", { class: "value" }, fmt(n, m[n])), deltaNode(n, m[n], b && b[n]))));
+}
+function bar(label, value, base) {
+  const pct = value == null ? 0 : Math.round(value * 100);
+  return h("div", { class: "barrow" }, h("span", {}, label),
+    h("div", { class: "bar" }, h("i", { class: pct < 50 ? "low" : "", style: `width:${pct}%` })),
+    h("span", { class: "num" }, value == null ? "n/a" : pct + "%"));
+}
+function renderRetrieval(m, b) {
+  const rows = [1, 3, 5, 10].filter(k => m["hit_all_at_" + k] != null);
+  if (!rows.length) return null;
+  return [h("h2", {}, "Retrieval (all gold tables found in top-k)"), h("div", { class: "card" },
+    rows.map(k => bar("top " + k, m["hit_all_at_" + k])),
+    h("p", { class: "muted", style: "margin:8px 0 0" }, "Recall@k: " +
+      rows.map(k => `k=${k} ${fmt("recall_at_" + k, m["recall_at_" + k])}`).join(" · ")))];
+}
+function renderBreakdown(m) {
+  const cat = m.pass_rate_by_category, spl = m.pass_rate_by_split;
+  if (!cat) return null;
+  return [h("h2", {}, "Pass rate"), h("div", { class: "grid2" },
+    h("div", { class: "card" }, h("b", {}, "By category"), Object.entries(cat).map(([k, v]) => bar(k, v))),
+    h("div", { class: "card" }, h("b", {}, "By split"), Object.entries(spl || {}).map(([k, v]) => bar(k, v)),
+      h("p", { class: "muted", style: "margin:8px 0 0" }, "Never tune against holdout: if dev rises while holdout does not, you are overfitting.")))];
+}
+function chips(c) {
+  const gold = new Set((c.gold_tables || []).map(t => t.toLowerCase()));
+  const got = new Set((c.retrieved || []).map(t => t.toLowerCase()));
+  const out = (c.retrieved || []).map(t => h("span", { class: "chip" + (gold.has(t.toLowerCase()) ? " hit" : "") }, t));
+  for (const t of c.gold_tables || []) if (!got.has(t.toLowerCase())) out.push(h("span", { class: "chip miss" }, "missing: " + t));
+  return out.length ? out : h("span", { class: "muted" }, "none");
+}
+function detail(c) {
+  const kv = (k, v) => v == null || v === "" ? null : [h("span", {}, k), h("span", {}, v)];
+  return h("div", {},
+    h("div", { class: "kv" }, kv("Question", c.question), kv("Expected", c.expect), kv("Outcome", c.outcome),
+      kv("Attempts", c.attempts), kv("Confidence", c.confidence), kv("Latency", c.generation_ms != null ? c.generation_ms + " ms" : null),
+      kv("Clarification", c.clarification_question), kv("Error", c.error ? `${c.error_stage || ""} ${c.error}` : null),
+      kv("Gold problem", c.gold_error)),
+    h("div", {}, h("b", {}, "Retrieved tables "), h("span", { class: "muted" }, "(green = needed, red = needed but not retrieved)")),
+    h("div", { style: "margin:4px 0 10px" }, chips(c)),
+    c.generated_sql ? [h("b", {}, "Generated SQL"), h("pre", {}, c.generated_sql)] : null,
+    c.gold_sql ? [h("b", {}, "Gold SQL"), h("pre", {}, c.gold_sql)] : null);
+}
+function renderCases(cases) {
+  const wrap = h("div", {});
+  const status = h("select", {}, ["all", "failed", "passed", "error"].map(s => h("option", { value: s }, s === "all" ? "All results" : s[0].toUpperCase() + s.slice(1))));
+  const cats = [...new Set(cases.map(c => c.category))].sort();
+  const cat = h("select", {}, h("option", { value: "" }, "All categories"), cats.map(c => h("option", { value: c }, c)));
+  const q = h("input", { type: "search", placeholder: "Search question or SQL…" });
+  const body = h("tbody", {});
+  function draw() {
+    body.replaceChildren();
+    const needle = q.value.toLowerCase();
+    const shown = cases.filter(c => {
+      const s = caseStatus(c)[0];
+      if (status.value === "failed" && s !== "fail") return false;
+      if (status.value === "passed" && s !== "pass") return false;
+      if (status.value === "error" && s !== "error") return false;
+      if (cat.value && c.category !== cat.value) return false;
+      return !needle || (c.question + " " + (c.generated_sql || "") + " " + c.id).toLowerCase().includes(needle);
+    });
+    for (const c of shown) {
+      const [cls, label] = caseStatus(c);
+      const row = h("tr", { class: "case" }, h("td", {}, h("span", { class: "badge " + cls }, label)), h("td", {}, c.id),
+        h("td", {}, c.category), h("td", {}, c.question), h("td", {}, c.outcome || "–"),
+        h("td", { class: "num" }, c.generation_ms != null ? c.generation_ms : c.retrieval_ms != null ? c.retrieval_ms : "–"));
+      let open = null;
+      row.addEventListener("click", () => {
+        if (open) { open.remove(); open = null; return; }
+        open = h("tr", { class: "detail" }, h("td", { colspan: 6 }, detail(c)));
+        row.after(open);
+      });
+      body.append(row);
+    }
+    if (!shown.length) body.append(h("tr", {}, h("td", { colspan: 6, class: "muted" }, "No cases match.")));
+  }
+  [status, cat].forEach(e => e.addEventListener("change", draw)); q.addEventListener("input", draw);
+  wrap.append(h("div", { class: "filters" }, status, cat, q),
+    h("div", { class: "card", style: "padding:0 8px" }, h("table", {},
+      h("thead", {}, h("tr", {}, ["Result", "ID", "Category", "Question", "Outcome", "ms"].map((t, i) => h("th", { class: i === 5 ? "num" : "" }, t)))), body)));
+  draw();
+  return wrap;
+}
+
+// ── page ──────────────────────────────────────────────────────────────────────
+function render() {
+  const app = document.getElementById("app"), meta = document.getElementById("meta");
+  app.replaceChildren(); meta.replaceChildren();
+  const { report, baseline, checks } = state;
+  if (!report) {
+    const zone = h("div", { class: "drop" }, h("p", {}, h("b", {}, "Drop a report JSON here")),
+      h("p", {}, "from ", h("code", {}, "ai-engine/evals/reports/"), ". Drop ", h("code", {}, "baseline.json"),
+        " too for deltas. Or run ", h("code", {}, "uv run python -m evals dashboard"), " to build a page with everything embedded."));
+    ["dragover", "dragenter"].forEach(ev => zone.addEventListener(ev, e => { e.preventDefault(); zone.classList.add("over"); }));
+    zone.addEventListener("dragleave", () => zone.classList.remove("over"));
+    app.append(zone); return;
+  }
+  meta.append(...renderMeta(report));
+  const m = report.metrics, b = baseline ? baseline.metrics : null;
+  const sections = [renderVerdict(checks, baseline), h("h2", {}, "Headline"), renderTiles(m, b),
+    renderRetrieval(m, b), renderBreakdown(m), h("h2", {}, `Cases (${report.cases.length}). Click a row for details`),
+    renderCases(report.cases)];
+  app.append(...sections.flat().filter(Boolean));
+  if (m.invalid_gold_cases) app.prepend(h("div", { class: "banner info" }, `${m.invalid_gold_cases} case(s) have an unusable gold query and were not scored.`));
+}
+
+// Loading files by hand (open file:// pages cannot fetch other files).
+async function readJson(file) { return JSON.parse(await file.text()); }
+async function ingest(files, forceBaseline) {
+  for (const f of files) {
+    try {
+      const data = await readJson(f);
+      if (!data.metrics) throw new Error("not an eval report");
+      if (forceBaseline || !data.cases) state.baseline = data; else state.report = data;
+    } catch (e) { alert(`${f.name}: ${e.message}`); }
+  }
+  state.checks = null;   // the gate verdict is computed by the CLI, so it only exists in embedded data
+  state.manual = true;
+  render();
+}
+document.getElementById("pick-report").addEventListener("change", e => ingest(e.target.files, false));
+document.getElementById("pick-baseline").addEventListener("change", e => ingest(e.target.files, true));
+window.addEventListener("dragover", e => e.preventDefault());
+window.addEventListener("drop", e => { e.preventDefault(); ingest(e.dataTransfer.files, false); });
+render();
+</script>
+</body>
+</html>

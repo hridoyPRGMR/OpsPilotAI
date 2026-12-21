@@ -10,7 +10,9 @@ using OpsPilotAI.Infrastructure.AiEngine;
 using OpsPilotAI.Infrastructure.Middleware;
 using OpsPilotAI.Infrastructure.Security;
 using Scalar.AspNetCore;
+using Polly.Timeout;
 using Serilog;
+using Serilog.Events;
 
 // ── Bootstrap Serilog from appsettings before the host starts ─────────────────
 Log.Logger = new LoggerConfiguration()
@@ -85,9 +87,13 @@ try
             var attempt = TimeSpan.FromSeconds(engine.TimeoutSeconds);
 
             opts.Retry.MaxRetryAttempts = Math.Max(engine.MaxRetryAttempts, 1);
-            opts.Retry.ShouldHandle = engine.MaxRetryAttempts == 0
-                ? _ => ValueTask.FromResult(false)
-                : opts.Retry.ShouldHandle;
+            // Retry only when the engine could not be reached at all (connection refused, attempt
+            // timed out). An HTTP error *response* means the engine answered; for an overloaded
+            // model it has already retried or failed over, and repeating the whole call would only
+            // double the time the user waits.
+            opts.Retry.ShouldHandle = args => ValueTask.FromResult(
+                engine.MaxRetryAttempts > 0 &&
+                args.Outcome.Exception is HttpRequestException or TimeoutRejectedException);
             opts.AttemptTimeout.Timeout      = attempt;
             opts.TotalRequestTimeout.Timeout = attempt * (engine.MaxRetryAttempts + 1) + TimeSpan.FromSeconds(30);
             // The circuit breaker sampling window must be at least twice the attempt timeout.
@@ -207,6 +213,14 @@ try
     // Request logging via Serilog — logs method, path, status, elapsed time per request.
     app.UseSerilogRequestLogging(opts =>
     {
+        // A client that disconnects mid-request (Stop in the chat, closed tab) is not a server error.
+        opts.GetLevel = (ctx, _, ex) =>
+            ex is OperationCanceledException && ctx.RequestAborted.IsCancellationRequested
+                ? LogEventLevel.Information
+                : ex is not null || ctx.Response.StatusCode > 499
+                    ? LogEventLevel.Error
+                    : LogEventLevel.Information;
+
         opts.EnrichDiagnosticContext = (diag, ctx) =>
         {
             diag.Set("RequestHost", ctx.Request.Host.Value ?? string.Empty);
@@ -216,6 +230,23 @@ try
     });
 
     app.UseHttpsRedirection();
+
+    // Chat UI (wwwroot/chat). Static files are served before authentication on purpose: the page
+    // contains no secrets and no data. Every API call it makes still needs a valid X-Api-Key.
+    // "/chat" -> "/chat/" is a middleware, not MapGet: endpoint routing treats "/chat/" as a match
+    // for MapGet("/chat") and the static-file middleware skips any request that matched an endpoint,
+    // which would redirect "/chat/" to itself forever instead of serving index.html.
+    app.Use(async (context, next) =>
+    {
+        if (context.Request.Path == "/chat")
+        {
+            context.Response.Redirect("/chat/" + context.Request.QueryString);
+            return;
+        }
+        await next();
+    });
+    app.UseDefaultFiles();
+    app.UseStaticFiles();
 
     // Authentication first (identifies the client), then rate limiting (partitioned by that
     // client, so unauthenticated floods are limited per IP), then authorization.

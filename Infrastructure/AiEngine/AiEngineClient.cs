@@ -87,6 +87,15 @@ public sealed class AiEngineClient(HttpClient http, ILogger<AiEngineClient> logg
             return new AiEngineException(HttpStatusCode.BadGateway, "AI engine authentication failed.");
         }
 
+        // 503 at the generation stage = the model provider is overloaded or unreachable. The engine
+        // wrote that message for end users (no provider internals), so pass it through.
+        if (response.StatusCode == HttpStatusCode.ServiceUnavailable &&
+            string.Equals(error?.Stage, nameof(PipelineStage.SqlGeneration), StringComparison.OrdinalIgnoreCase) &&
+            error?.Error is { } busy)
+        {
+            return new AiEngineException(HttpStatusCode.ServiceUnavailable, busy, publicMessage: busy);
+        }
+
         var upstream = response.StatusCode == HttpStatusCode.GatewayTimeout
             ? HttpStatusCode.GatewayTimeout
             : HttpStatusCode.BadGateway;

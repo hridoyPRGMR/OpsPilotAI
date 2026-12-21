@@ -55,6 +55,7 @@ The engine lives in this repository under **[`ai-engine/`](ai-engine/)** (see it
 - **Health Checks**: `/healthz` probes PostgreSQL and the AI engine (engine outage = `Degraded`)
 - **Bring your own database**: connects to an existing PostgreSQL database (local, in Docker, or on a server), configured once in `.env`
 - **Containerised**: Docker Compose runs the AI engine and the gateway together
+- **Chat UI**: a single-page chat client at `/chat` with live progress, a results table, a "Show SQL" view and CSV export (see [Chat UI](#chat-ui))
 - **Interactive API docs**: Scalar at `/scalar`, with an `X-Api-Key` auth box
 
 ---
@@ -103,8 +104,12 @@ OpsPilotAI/
 │   │   ├── ApiKeyAuthenticationHandler.cs
 │   │   ├── ApiKeyAuthOptions.cs
 │   │   └── RateLimitingOptions.cs
-│   └── Middleware/
-│       └── GlobalExceptionHandlingMiddleware.cs
+│   ├── Middleware/
+│   │   └── GlobalExceptionHandlingMiddleware.cs
+│   └── Streaming/
+│       └── ServerSentEvents.cs         # SSE writer behind POST /api/query/stream
+│
+├── wwwroot/chat/index.html             # Chat UI (single static file, no build step)
 │
 ├── Controllers/
 │   ├── QueryController.cs              # POST /api/query  (production)
@@ -245,6 +250,17 @@ Outside Docker, each service reads its own config (the engine reads `ai-engine/.
 
 ---
 
+### Chat UI
+
+Open **http://localhost:5010/chat** (after `docker compose up -d --build`, or the port you run the gateway on locally), enter your `OPSPILOT_API_KEY`, and ask questions in plain English.
+
+- Shows what is happening while the model works (finding tables, writing SQL, checking it, running it read-only).
+- Answers appear as a table (or a single big number), with a **Show SQL** panel, **Copy SQL** and **Download CSV**.
+- If a question is ambiguous it asks for detail and puts your question back in the box so you can add it.
+- **Stop** cancels a running question on the server too.
+
+Current limits: each question is independent (no follow-ups like "and for Canada?" yet), and the API key is typed into the page and kept in session storage for that tab. That is fine for a demo or a trusted internal tool, but not for end users: real use needs per-user login and per-user table access first (see Future Enhancements).
+
 ### Configuration
 
 All settings live in `appsettings.json` (defaults) and `appsettings.Development.json` (overrides). Every section is validated at startup (`ValidateOnStart()`), so the app refuses to start on missing or invalid values.
@@ -289,6 +305,9 @@ Missing or invalid key → `401`. Rate limit exceeded → `429` with `Retry-Afte
 | Method | Route | Rate limit | Description |
 |--------|-------|------------|-------------|
 | `POST` | `/api/query` | `ai` | Run a natural language query end-to-end |
+| `POST` | `/api/query/stream` | `ai` | Same pipeline as server-sent events (`status` ... then one `result` or `error`); used by the chat UI |
+| `GET` | `/api/session` | `api` | Checks the API key only (never touches the AI engine or database); the chat's Connect button uses it |
+| `GET` | `/chat` | none | The chat UI (static page; its API calls still need `X-Api-Key`) |
 | `GET` | `/healthz` | none | Health check (PostgreSQL + AI engine) |
 
 **POST /api/query: request**
@@ -432,6 +451,10 @@ Failures map to clear status codes, and no stack trace leaks in production:
 
 **`/healthz` reports `Degraded`**
 - The gateway is up but the AI engine is unreachable or its database check fails. Check `docker compose logs ai-engine`.
+
+**Chat says "The AI model is busy or unreachable" (503)**
+- The model provider is overloaded or rate limiting you (common on free tiers and preview models). The engine tells you quickly instead of retrying for a minute.
+- Switch `LLM_MODEL` to a stable (non-preview) model, or set `LLM_FALLBACK_BASE_URL` / `LLM_FALLBACK_API_KEY` / `LLM_FALLBACK_MODEL` to a second provider that takes over automatically. Check `docker compose logs ai-engine` for the provider's own message.
 
 **LLM timeouts with a local model**
 - Raise the engine's `LLM_TIMEOUT_SECONDS` and the gateway's `AiEngine:TimeoutSeconds` together.

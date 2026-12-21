@@ -70,6 +70,7 @@ Environment variables (or `ai-engine/.env` when run outside Docker). In Docker, 
 | `LLM_TEMPERATURE` / `LLM_MAX_TOKENS` | `0.0` / `512` | |
 | `LLM_TIMEOUT_SECONDS` / `LLM_MAX_ATTEMPTS` | `300` / `2` | Attempts include self-correction retries |
 | `LLM_REASONING_EFFORT` | (unset) | Sent only if set, e.g. `low` for Gemini 3+/4 or OpenAI reasoning models |
+| `LLM_FALLBACK_BASE_URL` / `LLM_FALLBACK_API_KEY` / `LLM_FALLBACK_MODEL` | (unset) | Optional second model, used only when the main one returns 429/5xx, is unreachable or times out. Enabled when base URL and model are both set. Self-correction retries stay on whichever model answered. `LLM_REASONING_EFFORT` is never sent to it |
 | `EMBEDDING_BASE_URL` / `EMBEDDING_API_KEY` / `EMBEDDING_MODEL` | `http://localhost:8081/v1` / `local-dev-key` / `nomic-embed-text` | OpenAI-compatible `/embeddings` |
 | `EMBEDDING_DIMENSIONS` | `768` | Must match the model; defines the `vector(n)` column |
 | `EMBEDDING_BATCH_SIZE` | `16` | Inputs per embeddings request during indexing |

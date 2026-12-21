@@ -46,11 +46,24 @@ class Engine:
 
 
 def build_engine(settings: Settings, pool: AsyncConnectionPool) -> Engine:
+    has_fallback = bool(settings.llm_fallback_base_url and settings.llm_fallback_model)
     llm = AsyncOpenAI(
         base_url=settings.llm_base_url,
         api_key=settings.llm_api_key.get_secret_value(),
         timeout=settings.llm_timeout_seconds,
-        max_retries=1,  # the .NET gateway retries too; keep the product of both small
+        # Fail over instead of retrying the same struggling provider; without a fallback one
+        # quick retry still smooths over a transient blip.
+        max_retries=0 if has_fallback else 1,
+    )
+    fallback_llm = (
+        AsyncOpenAI(
+            base_url=settings.llm_fallback_base_url,
+            api_key=settings.llm_fallback_api_key.get_secret_value(),
+            timeout=settings.llm_timeout_seconds,
+            max_retries=0,
+        )
+        if has_fallback
+        else None
     )
     embeddings = AsyncOpenAI(
         base_url=settings.embedding_base_url,
@@ -79,6 +92,8 @@ def build_engine(settings: Settings, pool: AsyncConnectionPool) -> Engine:
         reasoning_effort=settings.llm_reasoning_effort or None,
         max_rows=settings.max_result_rows,
         default_top_k=settings.retrieval_top_k,
+        fallback_llm=fallback_llm,
+        fallback_model=settings.llm_fallback_model,
     )
     return Engine(pool, catalog, retriever, generator)
 
@@ -100,7 +115,10 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     await pool.open(wait=False)
     app.state.engine = build_engine(settings, pool)
     log.info(
-        "AI engine started (llm=%s, embeddings=%s)", settings.llm_model, settings.embedding_model
+        "AI engine started (llm=%s, fallback=%s, embeddings=%s)",
+        settings.llm_model,
+        settings.llm_fallback_model or "none",
+        settings.embedding_model,
     )
     try:
         yield

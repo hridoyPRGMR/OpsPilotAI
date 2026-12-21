@@ -44,3 +44,4 @@ entrypoint = "opspilot_ai_engine.main:app"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = ["."]  # lets tests import the `evals` harness package

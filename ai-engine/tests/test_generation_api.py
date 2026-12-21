@@ -4,6 +4,8 @@ import json
 from types import SimpleNamespace
 from typing import Any
 
+import httpx
+import openai
 import pytest
 from fastapi.testclient import TestClient
 
@@ -54,7 +56,10 @@ def answer(sql: str, conf: float = 0.9, tables: list[str] | None = None, **extra
 
 
 def make_client(
-    llm: FakeLlm, matches: list[SchemaMatch] | None = None, reasoning_effort: str | None = None
+    llm: FakeLlm,
+    matches: list[SchemaMatch] | None = None,
+    reasoning_effort: str | None = None,
+    fallback: Any = None,
 ) -> TestClient:
     generator = SqlGenerator(
         FakeRetriever([FILM] if matches is None else matches),  # type: ignore[arg-type]
@@ -66,6 +71,8 @@ def make_client(
         max_rows=100,
         default_top_k=5,
         reasoning_effort=reasoning_effort,
+        fallback_llm=fallback,
+        fallback_model="fallback-model" if fallback is not None else None,
     )
     engine = Engine(pool=None, catalog=None, retriever=None, generator=generator)  # type: ignore[arg-type]
     app.dependency_overrides[get_engine] = lambda: engine
@@ -157,3 +164,103 @@ def test_empty_clarification_string_means_none() -> None:
     res = make_client(llm).post("/v1/sql/generate", json={"question": "films?"}, headers=KEY)
     assert res.status_code == 200
     assert res.json()["clarificationQuestion"] is None
+
+
+# ── fallback model / provider outages ─────────────────────────────────────────
+
+_REQUEST = httpx.Request("POST", "https://provider.example/v1/chat/completions")
+
+
+def status_error(cls: type[openai.APIStatusError], code: int) -> openai.APIStatusError:
+    return cls("secret provider detail", response=httpx.Response(code, request=_REQUEST), body=None)
+
+
+class DownLlm(FakeLlm):
+    """A model server that fails every call with the given exception."""
+
+    def __init__(self, error: Exception) -> None:
+        super().__init__([])
+        self._error = error
+
+    async def _create(self, **kwargs: Any) -> Any:
+        self.calls.append(kwargs["messages"])
+        self.kwargs.append(kwargs)
+        raise self._error
+
+
+QUESTION = {"question": "how many films?"}
+
+
+def test_falls_back_when_primary_is_overloaded() -> None:
+    primary = DownLlm(status_error(openai.InternalServerError, 503))
+    fallback = FakeLlm([answer("SELECT COUNT(*) FROM film LIMIT 100")])
+    res = make_client(primary, fallback=fallback).post(
+        "/v1/sql/generate", json=QUESTION, headers=KEY
+    )
+    assert res.status_code == 200
+    assert res.json()["model"] == "fallback-model"  # reports the model that really answered
+    assert len(primary.calls) == 1 and len(fallback.calls) == 1
+
+
+def test_falls_back_on_rate_limit_timeout_and_connection_errors() -> None:
+    for error in (
+        status_error(openai.RateLimitError, 429),
+        openai.APITimeoutError(request=_REQUEST),
+        openai.APIConnectionError(request=_REQUEST),
+    ):
+        fallback = FakeLlm([answer("SELECT 1 FROM film LIMIT 1")])
+        res = make_client(DownLlm(error), fallback=fallback).post(
+            "/v1/sql/generate", json=QUESTION, headers=KEY
+        )
+        assert res.status_code == 200, type(error).__name__
+        assert res.json()["model"] == "fallback-model"
+
+
+def test_does_not_fall_back_on_a_bad_request() -> None:
+    primary = DownLlm(status_error(openai.BadRequestError, 400))
+    fallback = FakeLlm([answer("SELECT 1 FROM film LIMIT 1")])
+    res = make_client(primary, fallback=fallback).post(
+        "/v1/sql/generate", json=QUESTION, headers=KEY
+    )
+    assert res.status_code == 502  # our request is at fault, a second model would not help
+    assert fallback.calls == []
+
+
+def test_both_models_down_gives_a_clear_message_without_provider_details() -> None:
+    primary = DownLlm(status_error(openai.InternalServerError, 503))
+    fallback = DownLlm(status_error(openai.RateLimitError, 429))
+    res = make_client(primary, fallback=fallback).post(
+        "/v1/sql/generate", json=QUESTION, headers=KEY
+    )
+    assert res.status_code == 503
+    body = res.json()
+    assert body["stage"] == "SqlGeneration" and "busy" in body["error"]
+    assert "secret provider detail" not in res.text
+
+
+def test_overload_without_a_fallback_is_503_not_a_generic_502() -> None:
+    res = make_client(DownLlm(status_error(openai.InternalServerError, 503))).post(
+        "/v1/sql/generate", json=QUESTION, headers=KEY
+    )
+    assert res.status_code == 503 and "busy" in res.json()["error"]
+
+
+def test_self_correction_stays_on_the_fallback() -> None:
+    primary = DownLlm(status_error(openai.InternalServerError, 503))
+    fallback = FakeLlm([answer("DELETE FROM film"), answer("SELECT 1 FROM film LIMIT 1")])
+    res = make_client(primary, fallback=fallback).post(
+        "/v1/sql/generate", json=QUESTION, headers=KEY
+    )
+    assert res.status_code == 200 and res.json()["attempts"] == 2
+    assert len(primary.calls) == 1  # not re-tried on every correction round
+    assert len(fallback.calls) == 2
+
+
+def test_reasoning_effort_is_never_sent_to_the_fallback() -> None:
+    primary = DownLlm(status_error(openai.InternalServerError, 503))
+    fallback = FakeLlm([answer("SELECT 1 FROM film LIMIT 1")])
+    make_client(primary, reasoning_effort="low", fallback=fallback).post(
+        "/v1/sql/generate", json=QUESTION, headers=KEY
+    )
+    assert primary.kwargs[0]["reasoning_effort"] == "low"
+    assert "reasoning_effort" not in fallback.kwargs[0]

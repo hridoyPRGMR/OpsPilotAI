@@ -15,3 +15,6 @@ wheels/
 # Tooling caches
 .pytest_cache/
 .ruff_cache/
+
+# Eval run output (the baseline.json next to it IS committed)
+evals/reports/

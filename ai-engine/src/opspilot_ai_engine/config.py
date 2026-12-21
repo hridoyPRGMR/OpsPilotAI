@@ -39,6 +39,12 @@ class Settings(BaseSettings):
     # Optional, for hosted reasoning models (e.g. "low" for Gemini 3+/4). Unset = not sent.
     llm_reasoning_effort: str | None = None
 
+    # Optional second model, tried only when the primary is overloaded (429/5xx), unreachable or
+    # times out; e.g. a second free provider. Enabled when both base URL and model are set.
+    llm_fallback_base_url: str | None = None
+    llm_fallback_api_key: SecretStr = SecretStr("local-dev-key")
+    llm_fallback_model: str | None = None
+
     # ── Embeddings ─────────────────────────────────────────────────────────────
     embedding_base_url: str = "http://localhost:8081/v1"
     embedding_api_key: SecretStr = SecretStr("local-dev-key")

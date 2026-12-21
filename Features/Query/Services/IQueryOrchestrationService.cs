@@ -4,5 +4,9 @@ namespace OpsPilotAI.Features.Query.Services;
 
 public interface IQueryOrchestrationService
 {
-    Task<TextToSqlResult> ExecuteAsync(string question, CancellationToken cancellationToken = default);
+    /// <param name="progress">Optional. Receives a notification as each pipeline stage starts.</param>
+    Task<TextToSqlResult> ExecuteAsync(
+        string question,
+        IProgress<QueryProgress>? progress = null,
+        CancellationToken cancellationToken = default);
 }
