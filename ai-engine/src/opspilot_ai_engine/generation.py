@@ -34,7 +34,7 @@ RULES (strictly enforced):
 2. ALWAYS include a LIMIT clause of at most {max_rows} rows.
 3. Use ONLY the tables and columns listed in the schema below. Do not invent names.
 4. Write sql_query on a single line: no markdown, no code fences, no comments, no newlines.
-5. Use standard PostgreSQL syntax.
+5. Use standard PostgreSQL syntax. Copy table and column names EXACTLY as written in the schema, including the double quotes: a name shown as "Bookings" must be written "Bookings" (unquoted, Postgres lowercases it and the query fails).
 6. tables_used must list every table referenced by the query.
 7. confidence_score is your confidence (0.0-1.0) that the query answers the question correctly.
 8. If the question is ambiguous or the schema lacks the needed data, set confidence_score below {min_conf:.2f}, set clarification_needed to true, put a short question for the user in clarification_question, and leave sql_query empty. Otherwise set clarification_question to an empty string.

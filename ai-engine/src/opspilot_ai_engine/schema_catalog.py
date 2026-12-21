@@ -7,6 +7,7 @@ without a database.
 
 import asyncio
 import logging
+import re
 import time
 from collections.abc import Iterable
 from dataclasses import dataclass
@@ -180,8 +181,24 @@ def _qualifiers(col: ColumnInfo) -> list[str]:
     return q
 
 
+_SIMPLE_IDENT = re.compile(r"^[a-z_][a-z0-9_]*$")
+_RESERVED = frozenset(
+    "user order group table select from where limit offset column check default end "
+    "desc asc primary references references grant all analyse analyze both case cast "
+    "constraint current_user do else for foreign having in into leading not null on only "
+    "or placeholder session_user some symmetric then to trailing union unique using when".split()
+)
+
+
+def quote_ident(name: str) -> str:
+    """Return the identifier as it must be written in SQL (double-quoted when Postgres needs it)."""
+    if _SIMPLE_IDENT.match(name) and name not in _RESERVED:
+        return name
+    return '"' + name.replace('"', '""') + '"'
+
+
 def build_semantic_document(table: TableInfo, graph: Graph) -> str:
-    lines = [f"Table: {table.table_name}"]
+    lines = [f"Table: {quote_ident(table.table_name)}"]
     if table.description and table.description.strip():
         lines.append(f"Description: {table.description.strip()}")
 
@@ -189,13 +206,15 @@ def build_semantic_document(table: TableInfo, graph: Graph) -> str:
     for col in table.columns:
         q = _qualifiers(col)
         suffix = f" ({', '.join(q)})" if q else ""
-        lines.append(f"  - {col.name} ({col.data_type}){suffix}")
+        lines.append(f"  - {quote_ident(col.name)} ({col.data_type}){suffix}")
 
     edges = graph.get(table.table_name, [])
     if edges:
         lines.append("Relationships:")
         lines.extend(
-            f"  - {r.from_table}.{r.from_column} -> {r.to_table}.{r.to_column}" for r in edges
+            f"  - {quote_ident(r.from_table)}.{quote_ident(r.from_column)} -> "
+            f"{quote_ident(r.to_table)}.{quote_ident(r.to_column)}"
+            for r in edges
         )
 
     keywords = {table.table_name.lower()}

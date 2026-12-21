@@ -48,3 +48,13 @@ def test_semantic_document_contains_columns_relationships_keywords() -> None:
     assert "  - film_id (integer) (primary key, not null)" in doc
     assert "film.language_id -> language.language_id" in doc
     assert "Business Keywords:" in doc and "language" in doc
+
+
+def test_quote_ident_quotes_mixed_case_and_reserved_words():
+    from opspilot_ai_engine.schema_catalog import quote_ident
+
+    assert quote_ident("bookings") == "bookings"
+    assert quote_ident("Bookings") == '"Bookings"'
+    assert quote_ident("UserId") == '"UserId"'
+    assert quote_ident("user") == '"user"'
+    assert quote_ident('we"ird') == '"we""ird"'
