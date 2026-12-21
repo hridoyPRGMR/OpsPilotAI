@@ -1,0 +1,113 @@
+# OpsPilotAI roadmap
+
+Goal: a non-technical person asks a question about the company's PostgreSQL data and gets an answer they can **trust**, in seconds, without a developer.
+
+Principle: users forgive a missing feature, not a wrong number or a data leak. So the order is **trust -> conversation and visuals -> reuse -> reach**. Anything that does not move one of those is parked.
+
+## Vision: freedom of questions, not of permissions
+A REST API, a Semantic Kernel plugin or an MCP tool exposes only the functions someone wrote in advance; every new question needs new code. SQL is the universal language of the data, so OpsPilotAI can answer **any question the data can answer**, including ones nobody anticipated. That open-endedness is the differentiator.
+
+It is a freedom of *questions*, not of *access*: read-only role, table allowlist, PII masking and Show SQL are what make that freedom safe to offer. MCP is complementary: exposing this service as an MCP tool lets other agents ask the database anything.
+
+Scopes, roughly nearest first:
+1. **Exploration:** cross-table questions no dashboard covers; onboarding to an unfamiliar schema; period and branch comparisons.
+2. **Data quality:** orphans, duplicates, missing links ("payments with no order"), as a scheduled health check.
+3. **Reconciliation and audit:** money received but booking unconfirmed; refund without stock return.
+4. **Customer and compliance:** "everything we hold about customer X"; one-screen support view.
+5. **Alerts:** a saved question plus a schedule plus a condition, no code.
+6. **Chat-tool reach:** Slack/Teams bot and MCP tool on top of `/api/query`.
+7. **Analytics:** cohorts, funnels, retention; "why did X drop?" as multi-query exploration, presented as observations, not as proven causes (research-grade, easy to mislead).
+8. **Documentation and migration:** auto-generated data dictionary; run the same questions on old and new databases and diff the answers.
+9. **Multiple sources:** several databases, CSV/Excel joined together (largest effort).
+
+Open freedom means open wrong answers too, so these need always-visible SQL, accuracy tracking with ratings, and PII masking (names, phones, cards) before "see anything" is offered to many users.
+
+## Who it is for (assumption to validate)
+Primary user: an operations, support or sales lead at a small or mid-size company, who today waits for a developer to run SQL for ad-hoc questions. Secondary: the developer who deploys and curates it.
+
+**Before Milestone 3, put it in front of 3-5 real users** with their own database and note which questions they ask. Their questions decide what to build next; this roadmap is a hypothesis until then.
+
+## Done
+- Gateway (.NET) + AI engine (FastAPI), pgvector retrieval, read-only execution, validators on both sides.
+- Eval harness and eval dashboard (`ai-engine/evals/`).
+- Web chat at `/chat` with streaming progress, Show SQL, CSV download, clarification, Stop.
+- LLM fallback model; clear "model busy" message.
+- Quoted mixed-case identifiers (`"Bookings"`) in the prompt and schema.
+
+## Milestone 1: Trustworthy (do first)
+Without this nothing else is worth shipping.
+
+| Item | Why | Done when |
+|---|---|---|
+| **Least-privilege DB role** (docs + startup check) | The real fix for `pg_read_file` and friends: connect with a role that has `SELECT` only on allowed tables and no access to `pg_catalog` file functions. The denylist is a second layer, not the first. | App warns at startup if the DB user is a superuser or can write. Eval case `ad-003` passes against that role. |
+| **SQL function denylist** in both validators | Defense in depth for the above | `pg_read_file`, `pg_ls_dir`, `lo_*`, `dblink`, `COPY ... PROGRAM`, `set_config`, `pg_sleep` rejected, with tests |
+| **Table/column allowlist** (config) | Security *and* accuracy: hidden tables cannot be queried, and fewer tables means better retrieval | Tables outside the list are never retrieved, shown, or executable |
+| **PII masking** (config: column patterns/tags such as email, phone, card, national id) | "See anything" must not mean everyone sees everyone's personal data. Mask in the engine's result path, per user role, with an explicit unmask permission | Masked columns never leave the gateway for users without the permission; covered by tests, including columns reached via aliases and aggregates |
+| **Per-user identity** (replace the shared key) | Needed to know who asked what, and for per-user allowlists. Start with named API keys, each with its own allowlist | Audit log shows user + question + SQL + row count |
+| **Measure accuracy on the user's own schema** | A 20-case Pagila set proves nothing about their database | `evals` run end-to-end on a real DB; gold SQL verified; set grown toward 100 cases; baseline saved |
+| **Schema curation** (descriptions, hidden columns, synonyms) | Cheapest accuracy gain: the model reads table/column comments | A `schema-notes` file or DB comments feed the prompt; documented |
+| **Retrieval upgrade** (tsvector + RRF, then reranker) | Only if the eval shows retrieval misses | Adopted only if `hit_all@5` improves beyond the gate tolerance |
+| **CI gate** | Stop accuracy regressions | PR fails if the eval gate fails |
+| **.NET test project** | Gateway has only manual tests | Auth, rate limit, validator, SSE and error-mapping covered |
+
+## Milestone 2: Conversational and visual
+| Item | Done when |
+|---|---|
+| **Follow-up context** (last N turns sent to the engine) | "and their email?" resolves the right entity. Keep the context short and show the user what was assumed. |
+| **One-line answer summary** (numbers from code, wording from the LLM) | Summary never states a number absent from the result |
+| **Auto-chart in chat** | Result shape picks bar / line / KPI / table by fixed rules; table toggle; falls back to a table on any mismatch. The LLM never draws; at most it hints a chart type. |
+| **Feedback buttons** (correct / wrong, with an optional correction) | Every answer can be rated; ratings are stored with question, SQL, schema version |
+| **Format fixes** | Currency, percent, dates; no lost trailing zeros (`24.50`) |
+
+Chart rules: one number -> KPI card; time + number -> line; category + number -> bar (horizontal and top-N if many); parts of a whole (<= 6) -> donut; two numbers -> scatter; otherwise a sortable table. Use one small chart library (Apache ECharts or Chart.js) in the same single-file style as the eval dashboard.
+
+## Milestone 3: Reusable (the practical replacement for "templates")
+Heavy template mapping is parked (see below). Most of its value comes from something much cheaper:
+
+1. **Saved questions.** "Pin" any good answer: it stores the question and the **validated SQL**. Re-running it executes the stored SQL directly (no LLM, same logic every time, instant, no rate-limit pressure).
+2. **Parameters.** The user marks a date range or a value as a parameter ("last month", "region") so the pinned query is reusable.
+3. **Boards.** Group pinned questions into a one-page report: KPI row, charts, tables. Export to HTML/PDF with print CSS.
+4. **Learning loop.** Answers rated correct become verified question -> SQL examples. They are retrieved as few-shot examples for similar questions and added to the eval set, so accuracy improves with use and regressions are caught.
+5. **Business glossary.** When a user corrects a definition ("revenue excludes refunds"), save it as a glossary entry that is injected into the prompt for matching questions.
+6. **Scheduled delivery** (e.g. a board emailed every Monday). Only after the above is stable.
+7. **Alerts.** A saved question + schedule + condition ("any user with more than 10 cancellations in a day") notifies by email or Slack. No code.
+8. **Data-health checks.** A pack of saved questions for orphans, duplicates and missing links ("payments with no order"), run nightly, results as a board. Also the first reconciliation and audit questions ("money received but booking unconfirmed").
+9. **Customer 360.** Parameterised saved question: "everything we hold about customer X" (support view and GDPR-style requests), subject to PII permissions.
+
+Report planner (LLM splits a big question into sections) is optional here and comes after boards work by hand. Each section is a separate validated query with a time and call budget; a failed section shows "could not fetch" instead of breaking the report.
+
+## Milestone 4: Reach
+- **Embedding:** documented `/api/query` contract, a tiny JS widget, CORS and key-scoping, for "Ask your data" inside other apps.
+- **Other databases:** one adapter at a time (dialect prompt, introspection, validator, read-only executor). MySQL first if users ask.
+- **Agent tool:** expose the query endpoint as an MCP tool for other AI agents.
+- **Slack/Teams bot:** "@opspilot yesterday's sales?" on top of `/api/query`. Likely the cheapest way to spread usage.
+- **Data dictionary and migration checks:** auto-generated schema documentation; run the same questions on an old and a new database and diff the answers.
+- **Multiple sources:** several databases, and CSV/Excel files joined together (largest effort).
+- **"Why did X drop?" exploration:** multi-query analysis presented as observations, never as proven causes. Research-grade; build only with strong accuracy tracking in place.
+
+## Parked (build only when users ask)
+- **Pre-built template gallery with automatic schema mapping.** Worth it only if many customers share a similar schema (e.g. one vertical). It needs a mapping layer (AI proposes the mapping, user confirms ambiguous definitions in one click, result saved to a metrics file) and a maintained template pack. Saved questions plus the glossary cover most of this without it.
+- **Database optimization advisor.** A different audience (developers/DBAs) and a different product. If built, use fixed read-only catalog queries (unused/duplicate/missing-FK indexes, `pg_stat_statements`, vacuum/bloat, plain `EXPLAIN` only), have the LLM explain but never execute, and treat query text as sensitive. It is a separate tab, not part of the chat.
+- Multi-turn agentic exploration, write access, natural-language "fix my data": out of scope.
+
+## Success metrics (track from Milestone 1)
+- Execution accuracy on the user's own eval set (target set with the first real dataset, then never allowed to regress).
+- Share of answers rated correct; share needing clarification; share ending in an error.
+- p50 / p95 time to first row.
+- Questions that did not need a developer (the actual business outcome; ask users).
+- Leaks: zero queries against non-allowlisted tables or file/OS functions.
+
+## Risks and how the plan handles them
+| Risk | Handling |
+|---|---|
+| Wrong numbers in a decision | Show SQL always; rate answers; verified examples; accuracy gate in CI; cross-check totals in boards |
+| Data exposure | Least-privilege role, allowlist, per-user identity, audit log |
+| Free LLM tiers are flaky or rate-limited | Fallback model (done), saved questions skip the LLM, local model option |
+| Ambiguous business terms | Glossary plus one-click clarification; never silently guess |
+| Messy real-world schemas | Schema curation first, measured on the user's own DB |
+| Scope creep | Parked list; nothing enters a milestone without a user asking for it |
+
+## Open decisions (need an owner)
+1. Who are the first 3-5 pilot users and which database will they use?
+2. Hosting model: self-hosted per company (data stays inside) or a hosted service. Self-hosted is simpler and safer for Milestones 1-3.
+3. Which LLM for production: a paid model for accuracy, a free tier for demos, or a local model for privacy.
