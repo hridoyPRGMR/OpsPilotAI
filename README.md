@@ -17,6 +17,8 @@
 
 ## Architecture
 
+Diagrams of the full flow, the safety layers and who sees what: **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** (kept up to date as the code changes; see [AGENTS.md](AGENTS.md)).
+
 OpsPilotAI is split into two services with a hard boundary between **trust** and **intelligence**:
 
 ```
