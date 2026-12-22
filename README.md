@@ -55,7 +55,7 @@ The engine lives in this repository under **[`ai-engine/`](ai-engine/)** (see it
 - **Health Checks**: `/healthz` probes PostgreSQL and the AI engine (engine outage = `Degraded`)
 - **Bring your own database**: connects to an existing PostgreSQL database (local, in Docker, or on a server), configured once in `.env`
 - **Containerised**: Docker Compose runs the AI engine and the gateway together
-- **Chat UI**: a single-page chat client at `/chat` with live progress, a results table, a "Show SQL" view and CSV export (see [Chat UI](#chat-ui))
+- **Chat UI**: a single-page chat client at `/chat` with live progress, follow-up questions, automatic charts (bar, line, donut, scatter, KPI) with a table toggle, a one-line summary, correct/wrong feedback buttons, a "Show SQL" view and CSV export (see [Chat UI](#chat-ui))
 - **Interactive API docs**: Scalar at `/scalar`, with an `X-Api-Key` auth box
 
 ---
@@ -259,7 +259,7 @@ Open **http://localhost:5010/chat** (after `docker compose up -d --build`, or th
 - If a question is ambiguous it asks for detail and puts your question back in the box so you can add it.
 - **Stop** cancels a running question on the server too.
 
-Current limits: each question is independent (no follow-ups like "and for Canada?" yet), and the API key is typed into the page and kept in session storage for that tab. That is fine for a demo or a trusted internal tool, but not for end users: real use needs per-user login and per-user table access first (see Future Enhancements).
+Current limits: each question is independent (no follow-ups like "and for Canada?" yet), and the API key is typed into the page and kept in session storage for that tab. That is fine for a demo or a trusted internal tool, but not for end users. Give each person their own client in `Authentication:ApiKeys` with its own table list and PII setting (see [Security](#security-and-access-control)); real login (SSO) is still future work.
 
 ### Configuration
 
@@ -295,6 +295,75 @@ All settings live in `appsettings.json` (defaults) and `appsettings.Development.
 
 ---
 
+## Security and access control
+
+"See anything" never means "everyone sees everything". Access is decided per API client, enforced in layers.
+
+### Per-client profiles
+
+Every entry in `Authentication:ApiKeys` is a client with its own limits:
+
+```jsonc
+"ApiKeys": [
+  { "ClientId": "operator", "Key": "<min 16 chars>", "CanViewPii": true },
+  { "ClientId": "analyst",
+    "KeySha256": "<sha256 hex of the key>",          // store a hash instead of the key
+    "AllowedTables": ["Bookings", "Rooms"],           // or AllowedTablesCsv: "Bookings,Rooms"
+    "CanViewPii": false,                              // default: personal data is masked
+    "DbRole": "analyst_ro" }                          // optional: SET LOCAL ROLE for this client's queries
+]
+```
+
+- **AllowedTables**: empty means every table the engine exposes. A listed client can neither retrieve, see (`/schema/tables`) nor query other tables. Bulk schema routes and `/diagnostics/*` are operator-only (unrestricted clients).
+- **CanViewPii** (default `false`): personal columns (`email`, `phone`, `password`, `ssn`, `card_number`, `token`, ... see `PII_COLUMNS`) come back as `***`. This also covers `SELECT *`, aliases and aggregates; filtering, joining or sorting on a protected column is refused rather than leaking through side channels. `count()` and `GROUP BY` stay allowed. The response lists `maskedColumns`, and the chat shows "Personal data hidden".
+- **DbRole**: the query runs as that PostgreSQL role (`SET LOCAL ROLE`), so the database itself refuses anything the role may not read. Treat it as defence in depth: the validators are what block `set_config('role', ...)`-style escapes.
+
+### Layers (outermost first)
+
+1. **Engine guard**: a real PostgreSQL parser (pglast) accepts exactly one `SELECT`; rejects DML anywhere (incl. writable CTEs), `SELECT INTO`, `FOR UPDATE`, and dangerous functions (`pg_*` except a safe list, `lo_*`, `dblink*`, `query_to_xml`, `set_config`, `nextval`, ...); enforces the table allowlist and PII rules. Violations go back to the model for self-correction.
+2. **Gateway validator**: re-checks the SQL after blanking literals, comments and quoted identifiers.
+3. **Execution**: `READ ONLY` transaction, `statement_timeout`, hard row cap, optional `DbRole`.
+4. **Result masker**: last line of defence, masks protected columns by name glob.
+
+### Engine-wide policy (engine environment)
+
+| Variable | Meaning |
+|---|---|
+| `ALLOWED_TABLES` | Comma list; everything else is invisible to every client |
+| `HIDDEN_COLUMNS` | `table.column` entries removed from the prompt and refused in SQL |
+| `PII_COLUMNS` | Extra column-name patterns to mask (globs) |
+| `SCHEMA_NOTES_FILE` | JSON of table/column descriptions, hidden columns and a business glossary (see `config/schema-notes.example.json`) |
+| `RETRIEVAL_JOIN_BRIDGES` | Extra join-path tables added after retrieval (default 3) |
+
+### Least-privilege database user
+
+Run the gateway as a role that can only read. At startup (and on `/healthz`, check `db-privileges`) the app warns if the user is a superuser or can write; set `Security__RequireLeastPrivilegeDbUser=true` to refuse to start instead. In Docker use `QUERY_DB_USER` / `QUERY_DB_PASSWORD` (they default to the target DB credentials, which you should replace):
+
+```sql
+CREATE ROLE opspilot_reader LOGIN PASSWORD '...' NOSUPERUSER NOCREATEDB NOCREATEROLE;
+GRANT CONNECT ON DATABASE yourdb TO opspilot_reader;
+GRANT USAGE ON SCHEMA public TO opspilot_reader;
+GRANT SELECT ON ALL TABLES IN SCHEMA public TO opspilot_reader;   -- or only the allowed tables
+```
+
+The engine needs a separate role that can create `schema_embeddings`.
+
+### Audit log
+
+Every question writes one JSON line to `Audit:Path` (default `logs/audit-.log`): client, question, SQL, tables (from the parser, not from retrieval), row count, masked columns, outcome (`ok`, `clarification`, `blocked`, `failed`, `cancelled`, `error`) and duration.
+
+### Tests
+
+```bash
+cd ai-engine && uv run pytest -q && uv run ruff check .      # engine
+dotnet test tests/OpsPilotAI.Tests                           # gateway
+# Postgres integration tests run when these are set (a superuser URL and a reader URL):
+#   OPSPILOT_TEST_PG, OPSPILOT_TEST_PG_ADMIN
+python scripts/e2e/run_e2e.py                                # full stack with a stub LLM
+```
+
+---
+
 ## API Endpoints
 
 Every endpoint except `/healthz` and the API docs (`/scalar`, `/openapi/v1.json`) requires an `X-Api-Key` header.
@@ -306,6 +375,7 @@ Missing or invalid key → `401`. Rate limit exceeded → `429` with `Retry-Afte
 |--------|-------|------------|-------------|
 | `POST` | `/api/query` | `ai` | Run a natural language query end-to-end |
 | `POST` | `/api/query/stream` | `ai` | Same pipeline as server-sent events (`status` ... then one `result` or `error`); used by the chat UI |
+| `POST` | `/api/feedback` | `api` | Rate an answer `correct` / `wrong` (optional `correction`, `schemaVersion`, `model`); appended to `Feedback:Path` (default `logs/feedback.jsonl`) |
 | `GET` | `/api/session` | `api` | Checks the API key only (never touches the AI engine or database); the chat's Connect button uses it |
 | `GET` | `/chat` | none | The chat UI (static page; its API calls still need `X-Api-Key`) |
 | `GET` | `/healthz` | none | Health check (PostgreSQL + AI engine) |
@@ -313,6 +383,12 @@ Missing or invalid key → `401`. Rate limit exceeded → `429` with `Retry-Afte
 **POST /api/query: request**
 ```json
 { "question": "How many films are in the Action category?" }
+```
+
+For a follow-up, add up to 5 earlier turns (oldest first); the question can then say "and their email?":
+```json
+{ "question": "and the Comedy category?",
+  "history": [{ "question": "How many films are in the Action category?", "sql": "SELECT COUNT(*) ..." }] }
 ```
 
 **POST /api/query: response**
@@ -326,9 +402,16 @@ Missing or invalid key → `401`. Rate limit exceeded → `429` with `Retry-Afte
   "executionTimeMs": 42,
   "error": null,
   "clarificationNeeded": false,
-  "clarificationQuestion": null
+  "clarificationQuestion": null,
+  "maskedColumns": [],
+  "summary": "Count: 64",
+  "contextQuestion": null,
+  "schemaVersion": "a1b2c3d4e5f6",
+  "model": "gemini-3.5-flash-lite"
 }
 ```
+
+`summary` is one line built by code from the rows (never by the model), so it cannot state a number that is not in the result. `contextQuestion` names the earlier question a follow-up was understood against. `schemaVersion` fingerprints the schema the SQL was written for; send it back with feedback.
 
 **When the question is ambiguous**, nothing is executed and the response asks the user for more detail:
 ```json

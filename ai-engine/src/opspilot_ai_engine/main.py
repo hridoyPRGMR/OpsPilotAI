@@ -33,6 +33,7 @@ from opspilot_ai_engine.errors import EngineError, Stage
 from opspilot_ai_engine.generation import SqlGenerator
 from opspilot_ai_engine.retrieval import Embedder, SchemaRetriever, VectorStore
 from opspilot_ai_engine.schema_catalog import SchemaCatalog
+from opspilot_ai_engine.schema_policy import SchemaNotes, SchemaVisibility, split_csv
 
 log = logging.getLogger("opspilot_ai_engine")
 
@@ -71,7 +72,12 @@ def build_engine(settings: Settings, pool: AsyncConnectionPool) -> Engine:
         timeout=settings.embedding_timeout_seconds,
         max_retries=2,
     )
-    catalog = SchemaCatalog(pool, settings.db_schema, settings.schema_cache_seconds)
+    visibility = SchemaVisibility.build(
+        split_csv(settings.allowed_tables),
+        split_csv(settings.hidden_columns),
+        SchemaNotes.load(settings.schema_notes_file),
+    )
+    catalog = SchemaCatalog(pool, settings.db_schema, settings.schema_cache_seconds, visibility)
     retriever = SchemaRetriever(
         catalog,
         Embedder(
@@ -81,6 +87,7 @@ def build_engine(settings: Settings, pool: AsyncConnectionPool) -> Engine:
             settings.embedding_batch_size,
         ),
         VectorStore(pool, settings.embedding_dimensions),
+        bridges=settings.retrieval_join_bridges,
     )
     generator = SqlGenerator(
         retriever,
@@ -94,6 +101,8 @@ def build_engine(settings: Settings, pool: AsyncConnectionPool) -> Engine:
         default_top_k=settings.retrieval_top_k,
         fallback_llm=fallback_llm,
         fallback_model=settings.llm_fallback_model,
+        catalog=catalog,
+        pii_patterns=split_csv(settings.pii_columns),
     )
     return Engine(pool, catalog, retriever, generator)
 
@@ -153,12 +162,24 @@ _errors: dict[int | str, dict] = {422: {"model": ErrorBody}, 502: {"model": Erro
 
 @v1.post("/sql/generate", response_model=GenerateSqlResponse, responses=_errors)
 async def generate_sql(body: GenerateSqlRequest, engine: EngineDep) -> GenerateSqlResponse:
-    return await engine.generator.generate(body.question, body.top_k)
+    return await engine.generator.generate(
+        body.question,
+        body.top_k,
+        allowed_tables=body.allowed_tables,
+        mask_pii=body.mask_pii,
+        history=body.history or (),
+    )
 
 
 @v1.post("/sql/prompt", response_model=PromptPreview, responses=_errors)
 async def preview_prompt(body: GenerateSqlRequest, engine: EngineDep) -> PromptPreview:
-    return await engine.generator.preview(body.question, body.top_k)
+    return await engine.generator.preview(
+        body.question,
+        body.top_k,
+        allowed_tables=body.allowed_tables,
+        mask_pii=body.mask_pii,
+        history=body.history or (),
+    )
 
 
 @v1.post("/schema/index", response_model=IndexResult, responses=_errors)

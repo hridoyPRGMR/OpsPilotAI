@@ -4,7 +4,7 @@ import asyncio
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass, field
-from typing import Literal, Protocol
+from typing import Any, Literal, Protocol
 
 from evals.dataset import GoldenCase
 from evals.executor import ExecutionResult
@@ -24,7 +24,9 @@ RETRIEVAL_KS = (1, 3, 5, 10)
 
 
 class Retriever(Protocol):
-    async def retrieve(self, question: str, top_k: int) -> list[SchemaMatch]: ...
+    async def retrieve(
+        self, question: str, top_k: int, tables: Any = None, bridges: int | None = None
+    ) -> list[SchemaMatch]: ...
 
 
 class Generator(Protocol):
@@ -45,6 +47,8 @@ class CaseResult:
     gold_tables: list[str]
     gold_sql: str | None = None
     retrieved: list[str] = field(default_factory=list)
+    # What the engine would put in the prompt: the top-k plus join-path bridge tables.
+    prompt_tables: list[str] = field(default_factory=list)
     retrieval_ms: int | None = None
     # generation (e2e mode only)
     outcome: Outcome | None = None
@@ -88,6 +92,7 @@ class EvalRunner:
         *,
         mode: Mode = "e2e",
         concurrency: int = 1,
+        prompt_top_k: int = 5,
     ) -> None:
         if mode == "e2e" and (generator is None or executor is None):
             raise ValueError("e2e mode needs a generator and an executor.")
@@ -95,6 +100,7 @@ class EvalRunner:
         self._generator = generator
         self._executor = executor
         self._mode = mode
+        self._prompt_top_k = prompt_top_k
         self._gate = asyncio.Semaphore(concurrency)
 
     async def run(self, cases: Sequence[GoldenCase]) -> list[CaseResult]:
@@ -123,9 +129,13 @@ class EvalRunner:
 
     async def _retrieve(self, case: GoldenCase, result: CaseResult) -> None:
         started = time.perf_counter()
-        matches = await self._retriever.retrieve(case.question, max(RETRIEVAL_KS))
+        # The plain similarity ranking (no bridges) is what hit@k and MRR describe...
+        matches = await self._retriever.retrieve(case.question, max(RETRIEVAL_KS), bridges=0)
         result.retrieval_ms = _ms(started)
         result.retrieved = [m.table_name for m in matches]
+        # ...and this is what the model actually gets to see.
+        prompt = await self._retriever.retrieve(case.question, self._prompt_top_k)
+        result.prompt_tables = [m.table_name for m in prompt]
 
     async def _generate(self, case: GoldenCase, result: CaseResult) -> None:
         assert self._generator is not None and self._executor is not None

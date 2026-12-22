@@ -1,0 +1,59 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      live_eval:
+        description: "Run the live LLM eval (needs LLM_API_KEY / EMBEDDING secrets and a database)"
+        type: boolean
+        default: false
+
+jobs:
+  engine:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: ai-engine
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - run: uv sync --frozen
+      - run: uv run ruff check .
+      - run: uv run pytest -q
+      - name: Golden dataset parses
+        run: uv run python -m evals validate-dataset --offline
+
+  gateway:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:pg17
+        env:
+          POSTGRES_PASSWORD: ci
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      OPSPILOT_TEST_PG: Host=localhost;Port=5432;Database=hotel;Username=opspilot_reader;Password=readerpw
+      OPSPILOT_TEST_PG_ADMIN: Host=localhost;Port=5432;Database=hotel;Username=postgres;Password=ci
+    steps:
+      - uses: actions/checkout@v4
+      - name: Prepare the test database
+        run: |
+          PGPASSWORD=ci psql -h localhost -U postgres -c 'CREATE DATABASE hotel'
+          PGPASSWORD=ci psql -h localhost -U postgres -d hotel -v ON_ERROR_STOP=1 -f scripts/e2e/hotel.sql
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+      - run: dotnet build OpsPilotAI.csproj -c Release
+      - run: dotnet test tests/OpsPilotAI.Tests -c Release
+
+  live-eval:
+    if: github.event_name == 'workflow_dispatch' && inputs.live_eval
+    runs-on: ubuntu-latest
+    needs: [engine]
+    steps:
+      - run: echo "Run `python -m evals run` from ai-engine against your database, then `python -m evals gate` against evals/baseline.json. Left manual: free LLM tiers are rate limited."

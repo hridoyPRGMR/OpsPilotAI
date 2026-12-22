@@ -1,6 +1,7 @@
 using System.Net;
 using System.Text.Json;
 using OpsPilotAI.Common.Exceptions;
+using OpsPilotAI.Infrastructure.Security;
 
 namespace OpsPilotAI.Infrastructure.AiEngine;
 
@@ -19,12 +20,18 @@ public sealed class AiEngineClient(HttpClient http, ILogger<AiEngineClient> logg
         new(StringComparer.OrdinalIgnoreCase) { "tables", "full", "relationships", "graph", "semantic" };
 
     public Task<EngineGenerateSqlResponse> GenerateSqlAsync(
-        string question, CancellationToken cancellationToken = default) =>
-        PostAsync<EngineGenerateSqlResponse>("v1/sql/generate", new EngineQuestionRequest(question), cancellationToken);
+        string question, ClientProfile profile, IReadOnlyList<Features.Query.Dtos.ConversationTurn>? history,
+        CancellationToken cancellationToken = default) =>
+        PostAsync<EngineGenerateSqlResponse>("v1/sql/generate", ToRequest(question, profile, history), cancellationToken);
 
     public Task<EnginePromptPreview> PreviewPromptAsync(
-        string question, CancellationToken cancellationToken = default) =>
-        PostAsync<EnginePromptPreview>("v1/sql/prompt", new EngineQuestionRequest(question), cancellationToken);
+        string question, ClientProfile profile, CancellationToken cancellationToken = default) =>
+        PostAsync<EnginePromptPreview>("v1/sql/prompt", ToRequest(question, profile), cancellationToken);
+
+    private static EngineQuestionRequest ToRequest(
+        string question, ClientProfile profile, IReadOnlyList<Features.Query.Dtos.ConversationTurn>? history = null) =>
+        new(question, AllowedTables: profile.AllowedTables, MaskPii: !profile.CanViewPii,
+            History: history?.Select(t => new EngineHistoryTurn(t.Question, t.Sql)).ToList());
 
     public async Task<IReadOnlyList<EngineSchemaMatch>> RetrieveSchemaAsync(
         string query, int topK, CancellationToken cancellationToken = default)
@@ -80,6 +87,10 @@ public sealed class AiEngineClient(HttpClient http, ILogger<AiEngineClient> logg
         {
             return new PipelineException(stage, message);
         }
+
+        // 403 = the caller's table list leaves nothing to query; the message is written for users.
+        if (response.StatusCode == HttpStatusCode.Forbidden && error?.Error is { } denied)
+            return new PipelineException(PipelineStage.SchemaRetrieval, denied);
 
         if (response.StatusCode == HttpStatusCode.Unauthorized)
         {

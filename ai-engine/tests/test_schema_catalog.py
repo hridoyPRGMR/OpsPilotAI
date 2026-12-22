@@ -58,3 +58,120 @@ def test_quote_ident_quotes_mixed_case_and_reserved_words():
     assert quote_ident("UserId") == '"UserId"'
     assert quote_ident("user") == '"user"'
     assert quote_ident('we"ird') == '"we""ird"'
+
+
+# ── Join-path bridges ─────────────────────────────────────────────────────────
+
+
+def _chain_graph() -> dict:
+    from opspilot_ai_engine.contracts import ColumnInfo, Relationship, TableInfo
+    from opspilot_ai_engine.schema_catalog import build_graph
+
+    names = ["customer", "address", "city", "country", "payment", "film", "store"]
+    tables = [
+        TableInfo(
+            table_name=n, columns=[ColumnInfo(name=f"{n}_id", data_type="int", is_primary_key=True)]
+        )
+        for n in names
+    ]
+    fks = [
+        Relationship(
+            from_table="customer",
+            from_column="address_id",
+            to_table="address",
+            to_column="address_id",
+        ),
+        Relationship(
+            from_table="address", from_column="city_id", to_table="city", to_column="city_id"
+        ),
+        Relationship(
+            from_table="city", from_column="country_id", to_table="country", to_column="country_id"
+        ),
+        Relationship(
+            from_table="payment",
+            from_column="customer_id",
+            to_table="customer",
+            to_column="customer_id",
+        ),
+    ]
+    return build_graph(tables, fks)
+
+
+def test_bridge_tables_finds_the_tables_between_two_anchors() -> None:
+    from opspilot_ai_engine.schema_catalog import bridge_tables
+
+    assert bridge_tables(["customer", "country"], _chain_graph()) == ["address", "city"]
+    # four foreign keys apart: out of reach by default, reachable when allowed to look further
+    assert bridge_tables(["payment", "country"], _chain_graph()) == []
+    assert bridge_tables(["payment", "country"], _chain_graph(), max_hops=4) == [
+        "address",
+        "city",
+        "customer",
+    ]
+
+
+def test_bridge_tables_ignores_adjacent_unrelated_and_too_distant_tables() -> None:
+    from opspilot_ai_engine.schema_catalog import bridge_tables
+
+    graph = _chain_graph()
+    assert bridge_tables(["customer", "address"], graph) == []  # already adjacent
+    assert bridge_tables(["customer", "film"], graph) == []  # no path at all
+    assert bridge_tables(["payment", "country"], graph, max_hops=2) == []  # too far
+    assert bridge_tables(["customer", "country"], graph, limit=1) == ["address"]
+    assert bridge_tables(["customer"], graph) == []
+
+
+def test_bridge_tables_respects_the_allowed_set() -> None:
+    from opspilot_ai_engine.schema_catalog import bridge_tables
+
+    assert (
+        bridge_tables(
+            ["customer", "country"], _chain_graph(), allowed={"customer", "country", "city"}
+        )
+        == []
+    )
+
+
+def test_retriever_appends_bridges_after_the_similarity_results() -> None:
+    import asyncio
+
+    from opspilot_ai_engine.contracts import SchemaMatch
+    from opspilot_ai_engine.retrieval import SchemaRetriever
+    from opspilot_ai_engine.schema_catalog import SchemaSnapshot
+
+    graph = _chain_graph()
+    tables = [t for t in graph]  # names only matter for documents below
+
+    class Catalog:
+        async def snapshot(self) -> SchemaSnapshot:
+            from opspilot_ai_engine.contracts import ColumnInfo, TableInfo
+
+            infos = [
+                TableInfo(table_name=n, columns=[ColumnInfo(name="id", data_type="int")])
+                for n in tables
+            ]
+            return SchemaSnapshot(infos, [], graph)
+
+    class Embedder:
+        async def embed_one(self, text: str) -> list[float]:
+            return [0.0]
+
+    class Store:
+        async def search(self, vector, top_k, tables=None):
+            return [
+                SchemaMatch(table_name=n, schema_text=n, score=s)
+                for n, s in (("customer", 0.9), ("country", 0.8))
+            ]
+
+    retriever = SchemaRetriever(Catalog(), Embedder(), Store(), bridges=3)  # type: ignore[arg-type]
+
+    async def scenario() -> None:
+        names = [m.table_name for m in await retriever.retrieve("customers from India", 2)]
+        assert names == ["customer", "country", "address", "city"]
+        assert "Table: address" in (await retriever.retrieve("x", 2))[2].schema_text
+        assert [m.table_name for m in await retriever.retrieve("x", 2, bridges=0)] == [
+            "customer",
+            "country",
+        ]
+
+    asyncio.run(scenario())

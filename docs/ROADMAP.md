@@ -37,6 +37,8 @@ Primary user: an operations, support or sales lead at a small or mid-size compan
 ## Milestone 1: Trustworthy (do first)
 Without this nothing else is worth shipping.
 
+**Status: implemented and tested, except the live-LLM accuracy baseline.** Engine 190 tests, gateway 100 tests (incl. Postgres integration), 36 end-to-end checks with a stub model. Not done: a saved end-to-end accuracy baseline with a real model (the free Gemini tier rate-limited the run); hybrid tsvector/RRF and a reranker were deliberately not adopted because the retrieval eval showed no gap (prompt_hit_all 100% on 55 cases, small schema; revisit on a large one). Per item: least-privilege role, denylist, allowlist, PII masking, per-client identity + audit, schema notes, CI gate, .NET tests are done. Golden set grown to 55 verified cases. See the README "Security" section.
+
 | Item | Why | Done when |
 |---|---|---|
 | **Least-privilege DB role** (docs + startup check) | The real fix for `pg_read_file` and friends: connect with a role that has `SELECT` only on allowed tables and no access to `pg_catalog` file functions. The denylist is a second layer, not the first. | App warns at startup if the DB user is a superuser or can write. Eval case `ad-003` passes against that role. |
@@ -51,6 +53,8 @@ Without this nothing else is worth shipping.
 | **.NET test project** | Gateway has only manual tests | Auth, rate limit, validator, SSE and error-mapping covered |
 
 ## Milestone 2: Conversational and visual
+
+**Status: implemented and tested, except wording by the model.** Follow-ups (history sent with the question, last question joins retrieval, the answer names the context and offers "ask on its own"), a code-built one-line summary, auto-charts (bar, line, donut, scatter, KPI; inline SVG, table toggle, falls back to the table), feedback buttons (`POST /api/feedback`, stored as JSON lines with the schema version) and number/date formatting are done. Deliberately not done: an LLM-worded summary (the summary is built by code, so it can never state a number that is not in the rows) and per-column type metadata from the database (formatting is inferred from values and column names). Not measured: how well follow-ups resolve with a real model, because the free Gemini tier is rate limited; the golden set has no multi-turn cases yet.
 | Item | Done when |
 |---|---|
 | **Follow-up context** (last N turns sent to the engine) | "and their email?" resolves the right entity. Keep the context short and show the user what was assumed. |

@@ -7,7 +7,7 @@
     <RootNamespace>OpsPilotAI</RootNamespace>
     <AssemblyName>OpsPilotAI</AssemblyName>
     <!-- The Python AI engine lives alongside the gateway; keep it out of the .NET build and publish output. -->
-    <DefaultItemExcludes>$(DefaultItemExcludes);ai-engine/**</DefaultItemExcludes>
+    <DefaultItemExcludes>$(DefaultItemExcludes);ai-engine/**;tests/**</DefaultItemExcludes>
   </PropertyGroup>
 
   <ItemGroup>

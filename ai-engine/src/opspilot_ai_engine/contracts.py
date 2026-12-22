@@ -33,6 +33,7 @@ class ColumnInfo(ApiModel):
     is_nullable: bool = True
     is_primary_key: bool = False
     is_foreign_key: bool = False
+    description: str | None = None
 
 
 class Relationship(ApiModel):
@@ -76,9 +77,26 @@ class IndexResult(ApiModel):
 # ── SQL generation ────────────────────────────────────────────────────────────
 
 
+class HistoryTurn(ApiModel):
+    """An earlier question in the same conversation and the SQL that answered it."""
+
+    question: str = Field(min_length=1, max_length=2000)
+    sql: str | None = Field(default=None, max_length=4000)
+
+
+MAX_HISTORY_TURNS = 5
+
+
 class GenerateSqlRequest(ApiModel):
     question: str = Field(min_length=3, max_length=2000)
     top_k: int | None = Field(default=None, ge=1, le=20)
+    # Per-caller policy, set by the gateway from the authenticated client's profile.
+    # None = every table the engine may show; a list narrows it (an empty list allows none).
+    allowed_tables: list[str] | None = None
+    # Mask protected (PII) columns in the generated SQL; refuse probing them.
+    mask_pii: bool = False
+    # Earlier turns, oldest first, so a follow-up such as "and their email?" can be resolved.
+    history: list[HistoryTurn] | None = Field(default=None, max_length=MAX_HISTORY_TURNS)
 
 
 class GenerateSqlResponse(ApiModel):
@@ -90,6 +108,9 @@ class GenerateSqlResponse(ApiModel):
     clarification_question: str | None
     attempts: int
     model: str
+    masked_columns: list[str] = Field(default_factory=list)
+    # Fingerprint of the schema the answer was written against (for feedback and audits).
+    schema_version: str | None = None
 
 
 class PromptPreview(ApiModel):

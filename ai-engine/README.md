@@ -31,7 +31,7 @@ All `/v1` routes require `X-Engine-Key`. JSON uses camelCase. Interactive docs a
 
 | Method | Route | Description |
 |--------|-------|-------------|
-| `POST` | `/v1/sql/generate` | `{question, topK?}` → `{sql, tablesUsed, relevantTables, confidenceScore, clarificationNeeded, clarificationQuestion, attempts, model}` |
+| `POST` | `/v1/sql/generate` | `{question, topK?, allowedTables?, maskPii?}` → `{sql, tablesUsed, relevantTables, maskedColumns, confidenceScore, clarificationNeeded, clarificationQuestion, attempts, model}`. `allowedTables` (per client, intersected with `ALLOWED_TABLES`; an empty list is a 403) and `maskPii` are sent by the gateway; the SQL is checked with a PostgreSQL parser (single SELECT, function denylist, table and PII policy) |
 | `POST` | `/v1/sql/prompt` | Preview the prompt and retrieved tables for a question |
 | `POST` | `/v1/schema/index` | Re-introspect the schema and atomically rebuild the embedding index |
 | `GET` | `/v1/schema/retrieve?query=&topK=` | Vector retrieval only |
@@ -75,6 +75,11 @@ Environment variables (or `ai-engine/.env` when run outside Docker). In Docker, 
 | `EMBEDDING_DIMENSIONS` | `768` | Must match the model; defines the `vector(n)` column |
 | `EMBEDDING_BATCH_SIZE` | `16` | Inputs per embeddings request during indexing |
 | `RETRIEVAL_TOP_K` | `5` | Default tables per question |
+| `RETRIEVAL_JOIN_BRIDGES` | `3` | After vector top-k, add up to this many intermediate tables on the foreign-key path between the hits (0 disables) |
+| `ALLOWED_TABLES` | (all) | Comma list of tables exposed to every client; others are never retrieved, shown or queryable |
+| `HIDDEN_COLUMNS` | (none) | `table.column` entries removed from prompts and refused in SQL |
+| `PII_COLUMNS` | built-in list | Column-name globs masked as `***` when the request has `maskPii` (email, phone, password, ssn, token ...) |
+| `SCHEMA_NOTES_FILE` | (unset) | JSON with table/column descriptions, hidden columns and a glossary; see `../config/schema-notes.example.json` |
 | `SCHEMA_CACHE_SECONDS` | `600` | Schema snapshot cache |
 | `MAX_RESULT_ROWS` | `100` | LIMIT the model is told to use |
 | `LOG_LEVEL` | `INFO` | |

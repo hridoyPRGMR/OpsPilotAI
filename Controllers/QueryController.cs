@@ -26,6 +26,7 @@ namespace OpsPilotAI.Controllers;
 [Route("api")]
 public sealed class QueryController(
     IQueryOrchestrationService orchestration,
+    IClientProfileProvider profiles,
     ILogger<QueryController> logger) : ControllerBase
 {
     private static readonly TimeSpan KeepAliveInterval = TimeSpan.FromSeconds(15);
@@ -42,7 +43,8 @@ public sealed class QueryController(
     {
         logger.LogInformation("Query request from {Client}: {Question}", User.Identity?.Name, request.Question);
 
-        var result = await orchestration.ExecuteAsync(request.Question, cancellationToken: cancellationToken);
+        var result = await orchestration.ExecuteAsync(
+            request.Question, profiles.For(User), history: request.History, cancellationToken: cancellationToken);
 
         return Ok(ToResponse(request.Question, result));
     }
@@ -68,7 +70,7 @@ public sealed class QueryController(
         // The pipeline writes events into a channel; this loop is the only writer to the response,
         // so events stay ordered and never interleave.
         var channel = Channel.CreateUnbounded<SseEvent>(new UnboundedChannelOptions { SingleReader = true });
-        var pipeline = RunPipelineAsync(request.Question, channel.Writer, cancellationToken);
+        var pipeline = RunPipelineAsync(request.Question, request.History, profiles.For(User), channel.Writer, cancellationToken);
 
         await Response.StartAsync(cancellationToken);
 
@@ -94,12 +96,14 @@ public sealed class QueryController(
         await pipeline;
     }
 
-    private async Task RunPipelineAsync(string question, ChannelWriter<SseEvent> events, CancellationToken cancellationToken)
+    private async Task RunPipelineAsync(
+        string question, IReadOnlyList<ConversationTurn>? history, ClientProfile client,
+        ChannelWriter<SseEvent> events, CancellationToken cancellationToken)
     {
         try
         {
             var progress = new ChannelProgress(events);
-            var result = await orchestration.ExecuteAsync(question, progress, cancellationToken);
+            var result = await orchestration.ExecuteAsync(question, client, progress, history, cancellationToken);
             events.TryWrite(new SseEvent("result", ToResponse(question, result)));
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -131,7 +135,12 @@ public sealed class QueryController(
         RowCount:              result.RowCount,
         ExecutionTimeMs:       result.ExecutionTimeMs,
         ClarificationNeeded:   result.ClarificationNeeded,
-        ClarificationQuestion: result.ClarificationQuestion);
+        ClarificationQuestion: result.ClarificationQuestion,
+        MaskedColumns:         result.MaskedColumns,
+        Summary:               result.Summary,
+        ContextQuestion:       result.ContextQuestion,
+        SchemaVersion:         result.SchemaVersion,
+        Model:                 result.Model);
 
     /// <summary>Synchronous IProgress: Progress&lt;T&gt; posts to the thread pool and can reorder events.</summary>
     private sealed class ChannelProgress(ChannelWriter<SseEvent> events) : IProgress<QueryProgress>

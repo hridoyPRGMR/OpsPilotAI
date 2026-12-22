@@ -7,6 +7,9 @@ namespace OpsPilotAI.Features.Query.Dtos;
 ///
 /// When the AI engine needs more information, Success is false, ClarificationNeeded is true
 /// and ClarificationQuestion holds the question to show the user; no SQL is executed.
+/// MaskedColumns lists output columns whose values were hidden because they hold personal data.
+/// Summary is a one-line description built by code from the rows (never by the model).
+/// ContextQuestion is the earlier question this answer was understood in light of, when the request had history.
 /// </summary>
 public sealed record QueryResponse(
     bool Success,
@@ -17,4 +20,9 @@ public sealed record QueryResponse(
     long ExecutionTimeMs,
     string? Error = null,
     bool ClarificationNeeded = false,
-    string? ClarificationQuestion = null);
+    string? ClarificationQuestion = null,
+    IReadOnlyList<string>? MaskedColumns = null,
+    string? Summary = null,
+    string? ContextQuestion = null,
+    string? SchemaVersion = null,
+    string? Model = null);

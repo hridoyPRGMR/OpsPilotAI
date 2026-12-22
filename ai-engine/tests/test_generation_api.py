@@ -21,7 +21,9 @@ class FakeRetriever:
     def __init__(self, matches: list[SchemaMatch]) -> None:
         self.matches = matches
 
-    async def retrieve(self, question: str, top_k: int) -> list[SchemaMatch]:
+    async def retrieve(self, question: str, top_k: int, tables: Any = None) -> list[SchemaMatch]:
+        self.last_tables = tables
+        self.last_query = question
         return self.matches[:top_k]
 
 
@@ -264,3 +266,63 @@ def test_reasoning_effort_is_never_sent_to_the_fallback() -> None:
     )
     assert primary.kwargs[0]["reasoning_effort"] == "low"
     assert "reasoning_effort" not in fallback.kwargs[0]
+
+
+def test_follow_up_history_reaches_the_prompt_and_the_retrieval_query() -> None:
+    llm = FakeLlm([answer("SELECT title FROM film LIMIT 5")])
+    retriever = FakeRetriever([FILM])
+    generator = SqlGenerator(
+        retriever,  # type: ignore[arg-type]
+        llm,  # type: ignore[arg-type]
+        model="m",
+        temperature=0.0,
+        max_tokens=256,
+        max_attempts=1,
+        max_rows=100,
+        default_top_k=5,
+    )
+    engine = Engine(pool=None, catalog=None, retriever=None, generator=generator)  # type: ignore[arg-type]
+    app.dependency_overrides[get_engine] = lambda: engine
+    res = TestClient(app).post(
+        "/v1/sql/generate",
+        json={
+            "question": "and their titles?",
+            "history": [
+                {
+                    "question": "films released in 2006",
+                    "sql": "SELECT * FROM film\nWHERE release_year = 2006",
+                }
+            ],
+        },
+        headers=KEY,
+    )
+    assert res.status_code == 200
+    system = llm.calls[0][0]["content"]
+    assert "CONVERSATION SO FAR" in system
+    assert "films released in 2006" in system
+    assert "SQL: SELECT * FROM film WHERE release_year = 2006" in system  # one line
+    assert llm.calls[0][1]["content"] == "and their titles?"
+    assert retriever.last_query == "films released in 2006 and their titles?"
+
+
+def test_a_null_history_is_the_same_as_none() -> None:
+    llm = FakeLlm([answer("SELECT title FROM film LIMIT 5")])
+    res = make_client(llm).post(
+        "/v1/sql/generate", json={"question": "film titles", "history": None}, headers=KEY
+    )
+    assert res.status_code == 200
+    assert "CONVERSATION" not in llm.calls[0][0]["content"]
+
+
+def test_no_history_means_no_conversation_block() -> None:
+    llm = FakeLlm([answer("SELECT title FROM film LIMIT 5")])
+    make_client(llm).post("/v1/sql/generate", json={"question": "film titles"}, headers=KEY)
+    assert "CONVERSATION" not in llm.calls[0][0]["content"]
+
+
+def test_history_is_capped() -> None:
+    turns = [{"question": f"q{i}"} for i in range(6)]
+    res = make_client(FakeLlm([])).post(
+        "/v1/sql/generate", json={"question": "and now?", "history": turns}, headers=KEY
+    )
+    assert res.status_code == 422

@@ -6,16 +6,20 @@ without a database.
 """
 
 import asyncio
+import hashlib
 import logging
 import re
 import time
-from collections.abc import Iterable
+from collections import Counter, deque
+from collections.abc import Collection, Iterable, Sequence
 from dataclasses import dataclass
+from functools import cached_property
 
 from psycopg.rows import dict_row
 from psycopg_pool import AsyncConnectionPool
 
 from opspilot_ai_engine.contracts import ColumnInfo, Relationship, TableInfo
+from opspilot_ai_engine.schema_policy import SchemaVisibility
 
 log = logging.getLogger(__name__)
 
@@ -51,7 +55,9 @@ SELECT
           AND kcu.column_name    = c.column_name
     ) AS is_foreign_key,
     obj_description(format('%%I.%%I', t.table_schema, t.table_name)::regclass, 'pg_class')
-        AS table_comment
+        AS table_comment,
+    col_description(format('%%I.%%I', t.table_schema, t.table_name)::regclass,
+                    c.ordinal_position::int) AS column_comment
 FROM information_schema.tables t
 LEFT JOIN information_schema.columns c
        ON t.table_name   = c.table_name
@@ -59,6 +65,11 @@ LEFT JOIN information_schema.columns c
 WHERE t.table_schema = %(schema)s
   AND t.table_type   = 'BASE TABLE'
   AND t.table_name  <> %(vector_table)s
+  -- Partitions are storage detail: the parent table is the one to query, and dozens of
+  -- near-identical partition documents would drown the real tables in retrieval.
+  AND NOT COALESCE(
+        (SELECT relispartition FROM pg_class
+          WHERE oid = format('%%I.%%I', t.table_schema, t.table_name)::regclass), false)
 ORDER BY t.table_name, c.ordinal_position
 """
 
@@ -102,6 +113,7 @@ async def extract_tables(pool: AsyncConnectionPool, schema: str) -> list[TableIn
                     is_nullable=row["is_nullable"] == "YES",
                     is_primary_key=row["is_primary_key"],
                     is_foreign_key=row["is_foreign_key"],
+                    description=row["column_comment"],
                 )
             )
     return list(tables.values())
@@ -167,6 +179,46 @@ def build_graph(tables: list[TableInfo], relationships: list[Relationship]) -> G
     return graph
 
 
+def bridge_tables(
+    anchors: Sequence[str],
+    graph: Graph,
+    allowed: Collection[str] | None = None,
+    limit: int = 3,
+    max_hops: int = 3,
+) -> list[str]:
+    """Tables that join the anchors together along foreign keys (schema linking by join path).
+
+    Similarity search finds the tables a question *mentions*; "customers from India" never names
+    ``address`` or ``city``, yet they sit between ``customer`` and ``country``. For every pair of
+    anchors this walks the shortest foreign-key path (at most ``max_hops`` edges) and counts the
+    intermediate tables that are not anchors themselves; the ``limit`` most-used ones are returned.
+    """
+    anchor_set = set(anchors)
+    adjacency = {t: sorted({r.to_table for r in rels}) for t, rels in graph.items()}
+    votes: Counter[str] = Counter()
+
+    for i, start in enumerate(anchors):
+        parent: dict[str, str | None] = {start: None}
+        queue = deque([(start, 0)])
+        while queue:
+            node, depth = queue.popleft()
+            if depth == max_hops:
+                continue
+            for neighbour in adjacency.get(node, ()):
+                if neighbour in parent or (allowed is not None and neighbour not in allowed):
+                    continue
+                parent[neighbour] = node
+                queue.append((neighbour, depth + 1))
+        for target in anchors[i + 1 :]:
+            step = parent.get(target)
+            while step is not None and step != start:
+                if step not in anchor_set:
+                    votes[step] += 1
+                step = parent[step]
+
+    return [t for t, _ in sorted(votes.items(), key=lambda kv: (-kv[1], kv[0]))[:limit]]
+
+
 # ── Semantic documents (what gets embedded) ───────────────────────────────────
 
 
@@ -206,7 +258,8 @@ def build_semantic_document(table: TableInfo, graph: Graph) -> str:
     for col in table.columns:
         q = _qualifiers(col)
         suffix = f" ({', '.join(q)})" if q else ""
-        lines.append(f"  - {quote_ident(col.name)} ({col.data_type}){suffix}")
+        note = f" -- {col.description.strip()}" if col.description else ""
+        lines.append(f"  - {quote_ident(col.name)} ({col.data_type}){suffix}{note}")
 
     edges = graph.get(table.table_name, [])
     if edges:
@@ -239,14 +292,35 @@ class SchemaSnapshot:
     relationships: list[Relationship]
     graph: Graph
 
-    def documents(self) -> dict[str, str]:
+    @cached_property
+    def _documents(self) -> dict[str, str]:
         return {t.table_name: build_semantic_document(t, self.graph) for t in self.tables}
+
+    def documents(self) -> dict[str, str]:
+        return self._documents
+
+    @cached_property
+    def version(self) -> str:
+        """Short fingerprint of the schema text; changes when tables, columns or notes change."""
+        digest = hashlib.sha256()
+        for name in sorted(self._documents):
+            digest.update(name.encode())
+            digest.update(self._documents[name].encode())
+        return digest.hexdigest()[:12]
 
 
 class SchemaCatalog:
     """Introspects the database and caches the result for ``ttl_seconds``."""
 
-    def __init__(self, pool: AsyncConnectionPool, schema: str, ttl_seconds: int) -> None:
+    def __init__(
+        self,
+        pool: AsyncConnectionPool,
+        schema: str,
+        ttl_seconds: int,
+        visibility: SchemaVisibility | None = None,
+    ) -> None:
+        self.visibility = visibility or SchemaVisibility()
+        self.schema = schema
         self._pool = pool
         self._schema = schema
         self._ttl = ttl_seconds
@@ -263,6 +337,7 @@ class SchemaCatalog:
             log.info("Introspecting PostgreSQL schema '%s'", self._schema)
             tables = await extract_tables(self._pool, self._schema)
             relationships = await extract_relationships(self._pool, self._schema)
+            tables, relationships = self.visibility.apply(tables, relationships)
             self._snapshot = SchemaSnapshot(
                 tables, relationships, build_graph(tables, relationships)
             )

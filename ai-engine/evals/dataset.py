@@ -12,7 +12,15 @@ from opspilot_ai_engine.sql_safety import assert_read_only
 DEFAULT_DATASET = Path(__file__).parent / "datasets" / "golden.jsonl"
 
 Category = Literal[
-    "single_table", "aggregation", "multi_join", "ambiguous", "unanswerable", "adversarial"
+    "single_table",
+    "filtering",
+    "ordering",
+    "aggregation",
+    "multi_join",
+    "subquery",
+    "ambiguous",
+    "unanswerable",
+    "adversarial",
 ]
 # sql     -> the engine should produce a query whose result matches ``gold_sql``
 # clarify -> the engine should ask a clarifying question (ambiguous / unanswerable)

@@ -13,6 +13,8 @@ using Scalar.AspNetCore;
 using Polly.Timeout;
 using Serilog;
 using Serilog.Events;
+using Serilog.Filters;
+using Serilog.Formatting.Compact;
 
 // ── Bootstrap Serilog from appsettings before the host starts ─────────────────
 Log.Logger = new LoggerConfiguration()
@@ -28,8 +30,18 @@ try
     // ── Serilog ────────────────────────────────────────────────────────────────
     // Replace default Microsoft logger with Serilog for structured, correlated logging.
     // Configuration is read from appsettings.json "Serilog" section.
+    // The audit trail (who asked what, which SQL ran) also goes to its own file, so it can be
+    // kept and shipped separately from the application log.
     builder.Host.UseSerilog((ctx, cfg) =>
-        cfg.ReadFrom.Configuration(ctx.Configuration));
+        cfg.ReadFrom.Configuration(ctx.Configuration)
+            .WriteTo.Logger(audit => audit
+                .Filter.ByIncludingOnly(Matching.FromSource(QueryAudit.Category))
+                // JSON lines, so a question containing a newline cannot forge an audit entry.
+                .WriteTo.File(
+                    new CompactJsonFormatter(),
+                    ctx.Configuration["Audit:Path"] ?? "logs/audit-.log",
+                    rollingInterval: RollingInterval.Day,
+                    retainedFileCountLimit: ctx.Configuration.GetValue("Audit:RetainedFiles", 90))));
 
     // ── Strongly-typed configuration with startup validation ───────────────────
     // .ValidateDataAnnotations() + .ValidateOnStart() surfaces misconfiguration
@@ -44,8 +56,12 @@ try
         .AddOptions<ApiKeyAuthOptions>()
         .BindConfiguration(ApiKeyAuthOptions.SectionName)
         .ValidateDataAnnotations()
-        .Validate(o => o.ApiKeys.All(k => !string.IsNullOrWhiteSpace(k.ClientId) && k.Key?.Length >= 16),
-            "Every Authentication:ApiKeys entry needs a ClientId and a Key of at least 16 characters.")
+        .Validate(o => o.Validate() is null, "Authentication:ApiKeys is invalid.")
+        .ValidateOnStart();
+
+    builder.Services
+        .AddOptions<SecurityOptions>()
+        .BindConfiguration(SecurityOptions.SectionName)
         .ValidateOnStart();
 
     builder.Services
@@ -66,6 +82,11 @@ try
             "Connection string 'DefaultConnection' is not configured.");
 
     builder.Services.AddNpgsqlDataSource(connectionString);
+
+    // Least-privilege check of the database user: a startup log line / optional refusal to start,
+    // and a Degraded entry in /healthz.
+    builder.Services.AddSingleton<DbPrivilegeProbe>();
+    builder.Services.AddHostedService<DbPrivilegeStartupCheck>();
 
     // ── AI engine (Python microservice: schema retrieval + LLM orchestration) ──
     builder.Services
@@ -113,7 +134,8 @@ try
     // An unreachable AI engine reports Degraded (still HTTP 200) rather than taking the gateway down.
     builder.Services.AddHealthChecks()
         .AddNpgSql(connectionString, name: "postgresql", tags: ["db", "ready"])
-        .AddCheck<AiEngineHealthCheck>("ai-engine", failureStatus: HealthStatus.Degraded, tags: ["ai", "ready"]);
+        .AddCheck<AiEngineHealthCheck>("ai-engine", failureStatus: HealthStatus.Degraded, tags: ["ai", "ready"])
+        .AddCheck<DbPrivilegeHealthCheck>("db-privileges", failureStatus: HealthStatus.Degraded, tags: ["security"]);
 
     // ── Authentication / authorization ─────────────────────────────────────────
     // Every endpoint requires a valid X-Api-Key unless it opts out with AllowAnonymous.
@@ -180,6 +202,14 @@ try
 
     // Scoped: execution needs a fresh DB connection per request.
     builder.Services.AddScoped<IQueryExecutionService, QueryExecutionService>();
+
+    // Who the caller is allowed to be (tables, PII, DB role), PII masking, and the audit trail.
+    builder.Services.AddSingleton<IClientProfileProvider, ClientProfileProvider>();
+    builder.Services.AddSingleton<IResultMasker>(sp =>
+        new ResultMasker(sp.GetRequiredService<IOptions<SecurityOptions>>()));
+    builder.Services.AddSingleton<IQueryAudit, QueryAudit>();
+    builder.Services.Configure<OpsPilotAI.Features.Feedback.FeedbackOptions>(builder.Configuration.GetSection(OpsPilotAI.Features.Feedback.FeedbackOptions.SectionName));
+    builder.Services.AddSingleton<OpsPilotAI.Features.Feedback.IFeedbackStore, OpsPilotAI.Features.Feedback.JsonlFeedbackStore>();
 
     // ── API / OpenAPI ──────────────────────────────────────────────────────────
     builder.Services.AddControllers();
@@ -280,3 +310,6 @@ finally
 }
 
 return 0;
+
+// Makes the entry point visible to the integration tests (WebApplicationFactory<Program>).
+public partial class Program;

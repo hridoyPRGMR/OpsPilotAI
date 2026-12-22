@@ -43,6 +43,15 @@ services:
       EMBEDDING_API_KEY:    "${EMBEDDING_API_KEY:-local-dev-key}"
       EMBEDDING_MODEL:      "${EMBEDDING_MODEL:-nomic-embed-text}"
       EMBEDDING_DIMENSIONS: "${EMBEDDING_DIMENSIONS:-768}"
+      # What may be shown (comma-separated; empty = no restriction). See "Security" in the README.
+      ALLOWED_TABLES:       "${ALLOWED_TABLES:-}"
+      HIDDEN_COLUMNS:       "${HIDDEN_COLUMNS:-}"
+      PII_COLUMNS:          "${PII_COLUMNS:-*email*,*phone*,*mobile*,*password*,*passwd*,*secret*,*ssn*,*national_id*,*nationalid*,*passport*,*card_number*,*cardnumber*,*credit_card*,*creditcard*,*cvv*,*iban*,*api_key*,*apikey*,*token*}"
+      # Business descriptions and a glossary, e.g. SCHEMA_NOTES_FILE=/app/config/schema-notes.json
+      SCHEMA_NOTES_FILE:    "${SCHEMA_NOTES_FILE:-}"
+      RETRIEVAL_JOIN_BRIDGES: "${RETRIEVAL_JOIN_BRIDGES:-3}"
+    volumes:
+      - ./config:/app/config:ro
     extra_hosts:
       - "host.docker.internal:host-gateway"
     expose:
@@ -60,17 +69,27 @@ services:
       ASPNETCORE_ENVIRONMENT: Production
       # API docs at http://localhost:5010/scalar. Set ENABLE_API_DOCS=false in .env to hide them.
       OpenApi__Enabled: "${ENABLE_API_DOCS:-true}"
+      # The gateway runs the generated SQL, so give it a read-only user (QUERY_DB_USER). It defaults
+      # to the TARGET_DB_* user, which works but is flagged in the logs and in /healthz if it is
+      # a superuser or can write. The AI engine keeps TARGET_DB_USER: it needs CREATE for its index table.
       ConnectionStrings__DefaultConnection: >-
         Host=${TARGET_DB_HOST:-host.docker.internal};
         Port=${TARGET_DB_PORT:-5432};
         Database=${TARGET_DB_NAME:?Set TARGET_DB_NAME in .env};
-        Username=${TARGET_DB_USER:?Set TARGET_DB_USER in .env};
-        Password=${TARGET_DB_PASSWORD:?Set TARGET_DB_PASSWORD in .env};
+        Username=${QUERY_DB_USER:-${TARGET_DB_USER:?Set TARGET_DB_USER in .env}};
+        Password=${QUERY_DB_PASSWORD:-${TARGET_DB_PASSWORD:?Set TARGET_DB_PASSWORD in .env}};
         SSL Mode=${TARGET_DB_SSLMODE:-prefer}
       AiEngine__BaseUrl: "http://ai-engine:8000"
       AiEngine__ApiKey:  "${ENGINE_API_KEY:?Set ENGINE_API_KEY in .env}"
       Authentication__ApiKeys__0__ClientId: "${OPSPILOT_CLIENT_ID:-default}"
       Authentication__ApiKeys__0__Key:      "${OPSPILOT_API_KEY:?Set OPSPILOT_API_KEY in .env}"
+      # The first client is the operator: it sees personal data unmasked unless you turn that off.
+      # More clients (people, apps, with their own table lists) can be added; see the README.
+      Authentication__ApiKeys__0__CanViewPii:       "${OPSPILOT_CAN_VIEW_PII:-true}"
+      Authentication__ApiKeys__0__AllowedTablesCsv: "${OPSPILOT_ALLOWED_TABLES:-}"
+      Authentication__ApiKeys__0__DbRole:           "${OPSPILOT_DB_ROLE:-}"
+      Security__PiiColumns: "${PII_COLUMNS:-*email*,*phone*,*mobile*,*password*,*passwd*,*secret*,*ssn*,*national_id*,*nationalid*,*passport*,*card_number*,*cardnumber*,*credit_card*,*creditcard*,*cvv*,*iban*,*api_key*,*apikey*,*token*}"
+      Security__RequireLeastPrivilegeDbUser: "${REQUIRE_LEAST_PRIVILEGE_DB_USER:-false}"
     extra_hosts:
       - "host.docker.internal:host-gateway"
     ports:
@@ -80,3 +99,9 @@ services:
       interval: 15s
       timeout: 5s
       retries: 3
+    volumes:
+      # Audit log, feedback and app logs survive restarts and rebuilds.
+      - app-logs:/app/logs
+
+volumes:
+  app-logs:

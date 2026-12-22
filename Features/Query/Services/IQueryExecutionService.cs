@@ -4,5 +4,6 @@ namespace OpsPilotAI.Features.Query.Services;
 
 public interface IQueryExecutionService
 {
-    Task<ExecutionResult> ExecuteAsync(string sql, CancellationToken cancellationToken = default);
+    /// <param name="dbRole">Optional PostgreSQL role to run the query under (SET LOCAL ROLE).</param>
+    Task<ExecutionResult> ExecuteAsync(string sql, string? dbRole = null, CancellationToken cancellationToken = default);
 }

@@ -116,7 +116,9 @@ class FakeRetriever:
     def __init__(self, ranking: list[str]) -> None:
         self.ranking = ranking
 
-    async def retrieve(self, question: str, top_k: int) -> list[SchemaMatch]:
+    async def retrieve(
+        self, question: str, top_k: int, tables=None, bridges=None
+    ) -> list[SchemaMatch]:
         return [SchemaMatch(table_name=t, schema_text=t, score=1.0) for t in self.ranking[:top_k]]
 
 

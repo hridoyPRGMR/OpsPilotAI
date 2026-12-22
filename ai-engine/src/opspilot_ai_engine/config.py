@@ -3,6 +3,8 @@ from functools import lru_cache
 from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from opspilot_ai_engine.schema_policy import DEFAULT_PII_COLUMNS
+
 
 class Settings(BaseSettings):
     """Engine configuration, read from environment variables (or a local .env file).
@@ -56,7 +58,20 @@ class Settings(BaseSettings):
     # ── Retrieval / generation ─────────────────────────────────────────────────
     retrieval_top_k: int = Field(default=5, ge=1, le=20)
     schema_cache_seconds: int = Field(default=600, ge=0)
+    # Tables that connect the retrieved ones along foreign keys (e.g. address and city between
+    # customer and country) are added to the prompt, up to this many. 0 disables.
+    retrieval_join_bridges: int = Field(default=3, ge=0, le=10)
     max_result_rows: int = Field(default=100, ge=1)
+
+    # ── What may be shown (comma-separated; empty = no restriction) ────────────
+    # Only these tables are introspected, embedded, shown to the model and queryable.
+    allowed_tables: str = ""
+    # Table.Column entries that are never shown to the model or accepted in SQL.
+    hidden_columns: str = ""
+    # Column-name glob patterns treated as personal data; masked for callers without permission.
+    pii_columns: str = DEFAULT_PII_COLUMNS
+    # JSON file with table/column descriptions and a glossary (see schema_policy.py).
+    schema_notes_file: str | None = None
 
 
 @lru_cache

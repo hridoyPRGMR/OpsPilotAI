@@ -30,8 +30,10 @@ public sealed class ApiKeyAuthenticationHandler(
 
         foreach (var client in apiKeys.CurrentValue.ApiKeys)
         {
-            var expected = SHA256.HashData(Encoding.UTF8.GetBytes(client.Key));
-            if (!CryptographicOperations.FixedTimeEquals(presented, expected))
+            var expected = client.KeySha256 is { Length: > 0 } hex
+                ? Convert.FromHexString(hex)
+                : SHA256.HashData(Encoding.UTF8.GetBytes(client.Key ?? string.Empty));
+            if (expected.Length != presented.Length || !CryptographicOperations.FixedTimeEquals(presented, expected))
                 continue;
 
             var identity = new ClaimsIdentity(

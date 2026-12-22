@@ -1,6 +1,7 @@
 """Prompt construction + LLM orchestration for text-to-SQL."""
 
 import logging
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -18,12 +19,15 @@ from opspilot_ai_engine.contracts import (
     MIN_CONFIDENCE,
     SQL_DRAFT_JSON_SCHEMA,
     GenerateSqlResponse,
+    HistoryTurn,
     PromptPreview,
     SchemaMatch,
     SqlDraft,
 )
 from opspilot_ai_engine.errors import EngineError, Stage
 from opspilot_ai_engine.retrieval import SchemaRetriever
+from opspilot_ai_engine.schema_catalog import SchemaCatalog
+from opspilot_ai_engine.sql_safety import SqlPolicy, enforce, protected_column_names
 
 log = logging.getLogger(__name__)
 
@@ -42,14 +46,63 @@ RULES (strictly enforced):
 Respond with a JSON object containing: sql_query, tables_used, confidence_score, clarification_needed, clarification_question.
 
 ### SCHEMA ###
-{schema}"""
+{schema}{extras}"""
+
+_GLOSSARY_BLOCK = """
+
+### BUSINESS DEFINITIONS (use these meanings) ###
+{glossary}"""
+
+_PROTECTED_BLOCK = """
+
+### PROTECTED COLUMNS ###
+These columns hold personal data and are masked for this user: {columns}.
+You may select them (they appear as ***) or count them, but never filter, join, sort or compute on them."""
+
+
+_HISTORY_BLOCK = """
+
+### CONVERSATION SO FAR (oldest first) ###
+The new question may refer to these ("their", "that", "and for last month?"). Resolve such
+references from here, keep the same filters unless the user changes them, and still follow every rule.
+If the reference is unclear, ask for clarification instead of guessing.
+{turns}"""
+
+
+def format_history(history: Sequence[HistoryTurn]) -> str:
+    lines = []
+    for number, turn in enumerate(history, 1):
+        lines.append(f"{number}. Question: {' '.join(turn.question.split())}")
+        if turn.sql:
+            lines.append(f"   SQL: {' '.join(turn.sql.split())}")
+    return "\n".join(lines)
+
+
+def retrieval_query(question: str, history: Sequence[HistoryTurn]) -> str:
+    """A follow-up is often too short to find its tables, so the last question joins the search."""
+    return f"{history[-1].question.strip()} {question.strip()}" if history else question
 
 
 def build_messages(
-    question: str, matches: list[SchemaMatch], max_rows: int
+    question: str,
+    matches: list[SchemaMatch],
+    max_rows: int,
+    *,
+    glossary: str = "",
+    protected: Sequence[str] = (),
+    history: Sequence[HistoryTurn] = (),
 ) -> list[dict[str, str]]:
     schema = "\n\n".join(m.schema_text for m in matches)
-    system = _SYSTEM_TEMPLATE.format(max_rows=max_rows, min_conf=MIN_CONFIDENCE, schema=schema)
+    extras = ""
+    if glossary.strip():
+        extras += _GLOSSARY_BLOCK.format(glossary=glossary.strip())
+    if protected:
+        extras += _PROTECTED_BLOCK.format(columns=", ".join(sorted(protected)))
+    if history:
+        extras += _HISTORY_BLOCK.format(turns=format_history(history))
+    system = _SYSTEM_TEMPLATE.format(
+        max_rows=max_rows, min_conf=MIN_CONFIDENCE, schema=schema, extras=extras
+    )
     return [
         {"role": "system", "content": system},
         {"role": "user", "content": question.strip()},
@@ -97,8 +150,14 @@ class SqlGenerator:
         default_top_k: int,
         fallback_llm: AsyncOpenAI | None = None,
         fallback_model: str | None = None,
+        catalog: SchemaCatalog | None = None,
+        pii_patterns: Sequence[str] = (),
     ) -> None:
         self._retriever = retriever
+        # With a catalog, every answer is checked against the tables the caller may see and
+        # protected columns are masked. Without one only the structural read-only check runs.
+        self._catalog = catalog
+        self._pii_patterns = tuple(pii_patterns)
         self._model = model
         self._temperature = temperature
         self._max_tokens = max_tokens
@@ -116,8 +175,24 @@ class SqlGenerator:
         self._max_rows = max_rows
         self._default_top_k = default_top_k
 
-    async def _relevant_schema(self, question: str, top_k: int | None) -> list[SchemaMatch]:
-        matches = await self._retriever.retrieve(question, top_k or self._default_top_k)
+    async def _visible_tables(self, allowed: list[str] | None) -> frozenset[str] | None:
+        """Tables this caller may use: what the engine shows, narrowed by the caller's list."""
+        if self._catalog is None:
+            return None if allowed is None else frozenset(allowed)
+        shown = {t.table_name for t in (await self._catalog.snapshot()).tables}
+        return frozenset(shown if allowed is None else shown & set(allowed))
+
+    async def _relevant_schema(
+        self, question: str, top_k: int | None, tables: frozenset[str] | None = None
+    ) -> list[SchemaMatch]:
+        if tables is not None and not tables:
+            raise EngineError(
+                Stage.SCHEMA_RETRIEVAL, "No tables are available to this API client.", 403
+            )
+        if tables is None:
+            matches = await self._retriever.retrieve(question, top_k or self._default_top_k)
+        else:
+            matches = await self._retriever.retrieve(question, top_k or self._default_top_k, tables)
         if not matches:
             raise EngineError(
                 Stage.SCHEMA_RETRIEVAL,
@@ -126,9 +201,52 @@ class SqlGenerator:
             )
         return matches
 
-    async def preview(self, question: str, top_k: int | None) -> PromptPreview:
-        matches = await self._relevant_schema(question, top_k)
-        system, user = build_messages(question, matches, self._max_rows)
+    async def _policy(
+        self, matches: list[SchemaMatch], mask_pii: bool
+    ) -> tuple[SqlPolicy | None, str, list[str]]:
+        """The SQL policy for these matches, the glossary text, and the protected column names."""
+        if self._catalog is None:
+            return None, "", []
+        snapshot = await self._catalog.snapshot()
+        by_name = {t.table_name: t for t in snapshot.tables}
+        shown = {
+            m.table_name: tuple(c.name for c in by_name[m.table_name].columns)
+            for m in matches
+            if m.table_name in by_name
+        }
+        everything = {t.table_name: [c.name for c in t.columns] for t in snapshot.tables}
+        protected = (
+            protected_column_names(self._pii_patterns, everything) if mask_pii else frozenset()
+        )
+        visibility = self._catalog.visibility
+        policy = SqlPolicy(
+            tables=shown,
+            schema=self._catalog.schema,
+            protected=protected,
+            hidden=visibility.hidden_for(shown),
+        )
+        return policy, visibility.notes.glossary_text(), sorted(protected)
+
+    async def preview(
+        self,
+        question: str,
+        top_k: int | None,
+        *,
+        allowed_tables: list[str] | None = None,
+        mask_pii: bool = False,
+        history: Sequence[HistoryTurn] = (),
+    ) -> PromptPreview:
+        tables = await self._visible_tables(allowed_tables)
+        matches = await self._relevant_schema(retrieval_query(question, history), top_k, tables)
+        _, glossary, protected = await self._policy(matches, mask_pii)
+        system, user = build_messages(
+            question,
+            matches,
+            self._max_rows,
+            glossary=glossary,
+            protected=protected,
+            history=history,
+        )
         return PromptPreview(
             system_prompt=system["content"],
             user_prompt=user["content"],
@@ -192,10 +310,27 @@ class SqlGenerator:
                 )
         raise AssertionError("unreachable: at least one endpoint is always configured")
 
-    async def generate(self, question: str, top_k: int | None) -> GenerateSqlResponse:
-        matches = await self._relevant_schema(question, top_k)
+    async def generate(
+        self,
+        question: str,
+        top_k: int | None,
+        *,
+        allowed_tables: list[str] | None = None,
+        mask_pii: bool = False,
+        history: Sequence[HistoryTurn] = (),
+    ) -> GenerateSqlResponse:
+        tables = await self._visible_tables(allowed_tables)
+        matches = await self._relevant_schema(retrieval_query(question, history), top_k, tables)
+        policy, glossary, protected = await self._policy(matches, mask_pii)
         known_tables = {m.table_name.lower(): m.table_name for m in matches}
-        messages = build_messages(question, matches, self._max_rows)
+        messages = build_messages(
+            question,
+            matches,
+            self._max_rows,
+            glossary=glossary,
+            protected=protected,
+            history=history,
+        )
         last_error = "no attempts made"
         endpoint_index = 0
         used_model = self._model
@@ -209,6 +344,9 @@ class SqlGenerator:
                     raise ValueError(
                         f"tables_used references tables not in the schema: {', '.join(unknown)}."
                     )
+                guarded = None
+                if policy is not None and not draft.clarification_needed:
+                    guarded = enforce(draft.sql_query, policy)  # UnsafeSqlError -> retry feedback
             except (ValidationError, ValueError) as err:
                 last_error = (
                     _validation_message(err) if isinstance(err, ValidationError) else str(err)
@@ -233,14 +371,21 @@ class SqlGenerator:
                 draft.clarification_needed,
             )
             return GenerateSqlResponse(
-                sql=None if draft.clarification_needed else draft.sql_query,
-                tables_used=[known_tables.get(t.lower(), t) for t in draft.tables_used],
+                sql=None
+                if draft.clarification_needed
+                else (guarded.sql if guarded else draft.sql_query),
+                # With a policy the parser's list of tables is the truth; otherwise the model's.
+                tables_used=list(guarded.relations)
+                if guarded
+                else [known_tables.get(t.lower(), t) for t in draft.tables_used],
+                masked_columns=list(guarded.masked_columns) if guarded else [],
                 relevant_tables=[m.table_name for m in matches],
                 confidence_score=draft.confidence_score,
                 clarification_needed=draft.clarification_needed,
                 clarification_question=draft.clarification_question,
                 attempts=attempt,
                 model=used_model,
+                schema_version=(await self._catalog.snapshot()).version if self._catalog else None,
             )
 
         raise EngineError(

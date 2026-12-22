@@ -12,6 +12,7 @@ from typing import Any
 # (absolute, in metric units). "lower": fail if it rises by more than the tolerance.
 DEFAULT_RULES: dict[str, tuple[str, float]] = {
     "hit_all_at_5": ("higher", 0.01),
+    "prompt_hit_all": ("higher", 0.01),
     "mrr": ("higher", 0.01),
     "execution_accuracy": ("higher", 0.03),
     "valid_sql_rate": ("higher", 0.03),

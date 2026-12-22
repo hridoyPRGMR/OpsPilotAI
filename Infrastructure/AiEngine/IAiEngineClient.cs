@@ -1,4 +1,5 @@
 using System.Text.Json;
+using OpsPilotAI.Infrastructure.Security;
 
 namespace OpsPilotAI.Infrastructure.AiEngine;
 
@@ -9,9 +10,13 @@ namespace OpsPilotAI.Infrastructure.AiEngine;
 /// </summary>
 public interface IAiEngineClient
 {
-    Task<EngineGenerateSqlResponse> GenerateSqlAsync(string question, CancellationToken cancellationToken = default);
+    /// <param name="profile">Whose question this is: its table list and PII permission shape the SQL.</param>
+    Task<EngineGenerateSqlResponse> GenerateSqlAsync(
+        string question, ClientProfile profile, IReadOnlyList<Features.Query.Dtos.ConversationTurn>? history,
+        CancellationToken cancellationToken = default);
 
-    Task<EnginePromptPreview> PreviewPromptAsync(string question, CancellationToken cancellationToken = default);
+    Task<EnginePromptPreview> PreviewPromptAsync(
+        string question, ClientProfile profile, CancellationToken cancellationToken = default);
 
     Task<IReadOnlyList<EngineSchemaMatch>> RetrieveSchemaAsync(
         string query, int topK, CancellationToken cancellationToken = default);

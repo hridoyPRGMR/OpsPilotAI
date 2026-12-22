@@ -4,6 +4,7 @@ using Dapper;
 using Npgsql;
 using OpsPilotAI.Common.Exceptions;
 using OpsPilotAI.Features.Query.Models;
+using OpsPilotAI.Infrastructure.Security;
 
 namespace OpsPilotAI.Features.Query.Services;
 
@@ -15,7 +16,8 @@ namespace OpsPilotAI.Features.Query.Services;
 ///   - a per-statement timeout bounds runaway queries
 ///   - the transaction is always rolled back
 ///   - at most MaxRows rows are materialised, whatever the query's LIMIT says
-/// For full isolation, also point DefaultConnection at a role that only has SELECT grants.
+/// For full isolation, connect as a role that only has SELECT grants (checked at startup, see
+/// DbPrivilegeCheck) and/or give each client a DbRole whose grants match what it may see.
 /// </summary>
 public sealed class QueryExecutionService(
     NpgsqlDataSource dataSource,
@@ -24,11 +26,12 @@ public sealed class QueryExecutionService(
 {
     private readonly QueryExecutionOptions _options = options.Value;
 
-    public async Task<ExecutionResult> ExecuteAsync(string sql, CancellationToken cancellationToken = default)
+    public async Task<ExecutionResult> ExecuteAsync(
+        string sql, string? dbRole = null, CancellationToken cancellationToken = default)
     {
         try
         {
-            return await ExecuteReadOnlyAsync(sql, cancellationToken);
+            return await ExecuteReadOnlyAsync(sql, dbRole, cancellationToken);
         }
         catch (PostgresException ex) when (IsQueryError(ex))
         {
@@ -47,7 +50,7 @@ public sealed class QueryExecutionService(
         ex.SqlState.StartsWith("22", StringComparison.Ordinal) ||
         ex.SqlState is PostgresErrorCodes.ReadOnlySqlTransaction or PostgresErrorCodes.QueryCanceled;
 
-    private async Task<ExecutionResult> ExecuteReadOnlyAsync(string sql, CancellationToken cancellationToken)
+    private async Task<ExecutionResult> ExecuteReadOnlyAsync(string sql, string? dbRole, CancellationToken cancellationToken)
     {
         var start = Stopwatch.GetTimestamp();
 
@@ -59,6 +62,19 @@ public sealed class QueryExecutionService(
             $"SET TRANSACTION READ ONLY; SET LOCAL statement_timeout = {timeoutMs};",
             transaction: transaction,
             cancellationToken: cancellationToken));
+
+        if (!string.IsNullOrEmpty(dbRole))
+        {
+            // The role name was validated when the configuration was read; quote it regardless.
+            // SET LOCAL ROLE lasts for this transaction only; the validators forbid SET/RESET/set_config,
+            // so the query cannot switch back.
+            if (!ApiClientKey.IsRoleName(dbRole))
+                throw new InvalidOperationException($"'{dbRole}' is not a valid PostgreSQL role name.");
+            await connection.ExecuteAsync(new CommandDefinition(
+                $"SET LOCAL ROLE \"{dbRole}\";",
+                transaction: transaction,
+                cancellationToken: cancellationToken));
+        }
 
         var rows = new List<object>();
         var truncated = false;

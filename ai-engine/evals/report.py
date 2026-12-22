@@ -36,6 +36,10 @@ def summarize(results: Sequence[CaseResult], mode: str = "e2e") -> dict[str, Any
             [hit_all_at_k(r.gold_tables, r.retrieved, k) for r in with_tables]
         )
     metrics["mrr"] = mean([reciprocal_rank(r.gold_tables, r.retrieved) for r in with_tables])
+    # Share of questions whose prompt contains every table the answer needs (top-k + join bridges).
+    metrics["prompt_hit_all"] = _rate(
+        [set(map(str.lower, r.gold_tables)) <= set(map(str.lower, r.prompt_tables)) for r in with_tables]
+    )
     metrics["retrieval_p50_ms"] = percentile(
         [r.retrieval_ms for r in results if r.retrieval_ms is not None], 50
     )
@@ -119,7 +123,7 @@ def _fmt(value: Any) -> str:
 
 
 _ROWS = [
-    ("Retrieval", ["hit_all_at_1", "hit_all_at_3", "hit_all_at_5", "hit_all_at_10", "mrr"]),
+    ("Retrieval", ["hit_all_at_1", "hit_all_at_3", "hit_all_at_5", "hit_all_at_10", "mrr", "prompt_hit_all"]),
     (
         "Generation",
         ["execution_accuracy", "valid_sql_rate", "over_clarification_rate", "avg_attempts"],

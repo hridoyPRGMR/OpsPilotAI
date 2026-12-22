@@ -104,6 +104,7 @@ async def _run(args: argparse.Namespace) -> int:
             ReadOnlyExecutor(pool) if args.mode == "e2e" else None,
             mode=args.mode,
             concurrency=args.concurrency,
+            prompt_top_k=settings.retrieval_top_k,
         )
         results = await runner.run(cases)
         meta = {

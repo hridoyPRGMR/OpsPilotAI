@@ -11,4 +11,5 @@ public sealed record ExecutionResult
     public int RowCount { get; init; }
     public long ExecutionTimeMs { get; init; }
     public string Message { get; init; } = string.Empty;
+    public IReadOnlyList<string> MaskedColumns { get; init; } = [];
 }

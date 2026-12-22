@@ -1,0 +1,11 @@
+{
+  "tables": {
+    "Bookings": {
+      "description": "One row per reservation. Cancelled ones have Status = 'Cancelled'.",
+      "columns": {"Total": "Gross amount in USD before refunds."}
+    }
+  },
+  "glossary": {
+    "revenue": "Sum of Bookings.Total where Status = 'Paid'."
+  }
+}

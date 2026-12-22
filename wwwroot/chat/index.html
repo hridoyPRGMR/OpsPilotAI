@@ -59,6 +59,24 @@
   summary { cursor: pointer; color: var(--muted); font-size: 13px; width: max-content; }
   pre { margin: 6px 0 0; padding: 10px 12px; background: var(--code); border-radius: 8px; overflow-x: auto;
         white-space: pre-wrap; word-break: break-word; font: 12.5px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+  .summary { margin: 0 0 8px; font-size: 14.5px; }
+  .ctx { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+  .linkbtn { border: 0; background: none; color: var(--accent); font: inherit; font-size: 13px; cursor: pointer; padding: 0; text-decoration: underline; }
+  .seg { display: inline-flex; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; margin: 0 0 8px; }
+  .seg button { border: 0; background: var(--card); color: var(--muted); font: inherit; font-size: 13px; padding: 4px 12px; cursor: pointer; }
+  .seg button[aria-pressed="true"] { background: var(--accent); color: var(--accent-ink); }
+  .chart { padding: 12px 14px; }
+  .chart svg { display: block; width: 100%; height: auto; overflow: visible; }
+  .chart .axis text { fill: var(--muted); font-size: 11px; }
+  .chart .axis line, .chart .grid { stroke: var(--line); }
+  .chart .lbl { fill: var(--ink); font-size: 12px; }
+  .chart .val { fill: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; }
+  .chart .cap { color: var(--muted); font-size: 12px; margin-top: 6px; }
+  .legend { display: grid; gap: 4px; font-size: 13px; margin-top: 8px; }
+  .legend i { display: inline-block; width: 10px; height: 10px; border-radius: 3px; margin-right: 7px; }
+  .feedback { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; flex: 1 1 100%; color: var(--muted); font-size: 13px; }
+  .fbform { flex: 1 1 100%; display: grid; gap: 6px; }
+  .fbform textarea { width: 100%; border: 1px solid var(--line); background: var(--card); color: var(--ink); border-radius: 8px; padding: 8px 10px; font: inherit; font-size: 13px; resize: vertical; min-height: 60px; }
   .note { border-left: 3px solid var(--accent); padding: 4px 0 4px 12px; }
   .note small { display: block; color: var(--muted); margin-top: 4px; }
   .err { background: var(--bad-bg); color: var(--bad); border-radius: 10px; padding: 10px 14px; }
@@ -120,7 +138,8 @@
 <script>
 "use strict";
 const KEY_STORE = "opspilot.apiKey";
-const state = { key: sessionStorage.getItem(KEY_STORE) || "", running: false, abort: null, tables: [], tablesState: "idle" };
+const state = { key: sessionStorage.getItem(KEY_STORE) || "", running: false, abort: null, tables: [], tablesState: "idle", history: [] };
+const MAX_HISTORY = 5;
 const $ = id => document.getElementById(id);
 const log = $("log"), input = $("input"), send = $("send");
 
@@ -152,7 +171,8 @@ async function checkHealth() {
   try {
     const text = (await (await fetch("/healthz", { cache: "no-store" })).text()).trim();
     if (text === "Healthy") { pill.textContent = "connected"; pill.className = "pill ok"; }
-    else if (text === "Degraded") { pill.textContent = "AI engine unreachable"; pill.className = "pill warn"; }
+    else if (text === "Degraded") { pill.textContent = "connected, with warnings"; pill.className = "pill warn";
+      pill.title = "The AI engine is slow or unreachable, or a security check found a problem (for example the database user can write). See the gateway log or /healthz."; }
     else { pill.textContent = "database unreachable"; pill.className = "pill down"; }
   } catch { pill.textContent = "server unreachable"; pill.className = "pill down"; }
 }
@@ -235,34 +255,214 @@ function addBot() {
           h("small", {}, "I put your question back in the box: add the missing detail and send it again.")));
       }
       if (!res.success) return set(h("div", { class: "err" }, "No answer was produced for that question."));
-      set(renderAnswer(res));
+      set(renderAnswer(res, question));
+      if (res.sql) { state.history.push({ question, sql: res.sql }); state.history = state.history.slice(-MAX_HISTORY); }
     },
   };
 }
 
-const isNum = v => typeof v === "number";
-function cell(v) {
-  if (v === null || v === undefined) return h("span", { class: "null" }, "null");
+// ── formatting (display only: CSV and "Copy SQL" keep the raw values) ───────────
+const MONEY = /(amount|total|price|revenue|cost|sales|balance|fee|salary|payment|profit|spend|charge|income|expense)/i;
+const NOT_MONEY = /(count|qty|quantity|number|^num_|average_?count)/i;
+const PLAIN_NUM = /(^|_)id$|[a-z]Id$|(^|_)year$|[a-z]Year$|zip|postal|phone/i;
+const ISO_DATE = /^\d{4}-\d{2}-\d{2}$/, ISO_TIME = /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}/;
+const nfCache = {};
+const nf = d => nfCache[d] ??= new Intl.NumberFormat("en-US", { minimumFractionDigits: d, maximumFractionDigits: d });
+
+function describeColumns(cols, rows) {
+  return cols.map(name => {
+    const vals = rows.map(r => r[name]).filter(v => v !== null && v !== undefined);
+    const info = { name, kind: "text", decimals: 0, plain: PLAIN_NUM.test(name), percent: /(percent|pct)/i.test(name) };
+    if (!vals.length) return info;
+    if (vals.every(v => typeof v === "number" && Number.isFinite(v))) {
+      info.kind = "number";
+      const money = MONEY.test(name) && !NOT_MONEY.test(name);
+      let d = 0;
+      for (const v of vals) { const t = String(v); if (!/e/i.test(t) && t.includes(".")) d = Math.max(d, t.split(".")[1].length); }
+      info.decimals = Math.min(money ? Math.max(d, 2) : d, 4);
+      info.money = money;
+    } else if (vals.every(v => typeof v === "string" && ISO_DATE.test(v))) info.kind = "date";
+    else if (vals.every(v => typeof v === "string" && ISO_TIME.test(v))) info.kind = "datetime";
+    else if (vals.some(v => typeof v === "object")) info.kind = "json";
+    return info;
+  });
+}
+function fmt(info, v) {
+  if (v === null || v === undefined) return "null";
+  if (info.kind === "number" && typeof v === "number")
+    return (info.plain ? String(v) : nf(info.decimals).format(v)) + (info.percent ? "%" : "");
+  if (info.kind === "datetime" && typeof v === "string") return v.replace("T", " ").slice(0, 16);
   if (typeof v === "object") return JSON.stringify(v);
   return String(v);
 }
-function renderAnswer(res) {
+function cellNode(info, v) { return v === null || v === undefined ? h("span", { class: "null" }, "null") : fmt(info, v); }
+
+// ── charts: fixed rules on the result's shape, drawn as inline SVG; the model never draws ──
+const SVGNS = "http://www.w3.org/2000/svg";
+function svg(tag, attrs, ...kids) {
+  const n = document.createElementNS(SVGNS, tag);
+  for (const [k, v] of Object.entries(attrs || {})) n.setAttribute(k, v);
+  for (const kid of kids.flat()) if (kid != null) n.append(kid.nodeType ? kid : document.createTextNode(String(kid)));
+  return n;
+}
+const PALETTE = ["#4f78ff", "#12a37f", "#e08a1e", "#c0352b", "#8a5cd6", "#5b6b82"];
+const clip = (t, n) => t.length > n ? t.slice(0, n - 1) + "…" : t;
+function niceTicks(lo, hi, count = 4) {
+  if (lo === hi) { hi = lo + 1; }
+  const raw = (hi - lo) / count, mag = 10 ** Math.floor(Math.log10(raw)), f = raw / mag;
+  const step = (f <= 1 ? 1 : f <= 2 ? 2 : f <= 5 ? 5 : 10) * mag;
+  const out = []; for (let t = Math.floor(lo / step) * step; t <= hi + step * 0.5; t += step) out.push(+t.toFixed(10));
+  return out;
+}
+const compact = v => Math.abs(v) >= 1e9 ? (v / 1e9).toFixed(1) + "B" : Math.abs(v) >= 1e6 ? (v / 1e6).toFixed(1) + "M"
+  : Math.abs(v) >= 1e4 ? (v / 1e3).toFixed(1) + "k" : nf(Number.isInteger(v) ? 0 : 2).format(v);
+
+function pickChart(infos, rows) {
+  if (rows.length < 2) return null;
+  const numeric = infos.filter(i => i.kind === "number" && !i.plain);
+  const time = infos.find(i => i.kind === "date" || i.kind === "datetime");
+  const label = infos.find(i => i !== time && (i.kind === "text" || i.kind === "date" || i.kind === "datetime"));
+  const wholeOk = i => !/(avg|average|mean|rate|ratio|pct|percent|min|max|score)/i.test(i.name);
+  if (time && numeric.length) return { type: "line", x: time, y: numeric[0] };
+  if (label && numeric.length) {
+    const y = numeric[0], vals = rows.map(r => r[y.name]).filter(v => typeof v === "number");
+    const parts = vals.length >= 2 && vals.length <= 6 && vals.every(v => v >= 0) && vals.some(v => v > 0) && wholeOk(y);
+    return { type: parts ? "donut" : "bar", label, y };
+  }
+  if (!label && !time && numeric.length >= 2 && rows.length >= 3) return { type: "scatter", x: numeric[0], y: numeric[1] };
+  return null;
+}
+function barChart(spec, rows) {
+  let items = rows.map(r => ({ label: String(r[spec.label.name] ?? "null"), v: r[spec.y.name] })).filter(i => typeof i.v === "number");
+  const total = items.length;
+  if (items.length > 15) items = items.sort((a, b) => b.v - a.v).slice(0, 15);
+  const lo = Math.min(0, ...items.map(i => i.v)), hi = Math.max(0, ...items.map(i => i.v)) || 1;
+  const W = 640, left = 150, right = 70, rowH = 26, H = items.length * rowH + 4, plot = W - left - right;
+  const x = v => left + ((v - lo) / (hi - lo || 1)) * plot, zero = x(0);
+  const node = svg("svg", { viewBox: `0 0 ${W} ${H}`, role: "img", "aria-label": `Bar chart of ${spec.y.name} by ${spec.label.name}` },
+    items.map((it, k) => {
+      const y = k * rowH + 3, x1 = Math.min(zero, x(it.v)), w = Math.max(1, Math.abs(x(it.v) - zero));
+      return svg("g", {},
+        svg("title", {}, `${it.label}: ${fmt(spec.y, it.v)}`),
+        svg("text", { class: "lbl", x: left - 8, y: y + 14, "text-anchor": "end" }, clip(it.label, 22)),
+        svg("rect", { x: x1, y, width: w, height: rowH - 8, rx: 3, fill: PALETTE[0] }),
+        svg("text", { class: "val", x: (it.v >= 0 ? x1 + w + 6 : x1 - 6), y: y + 14, "text-anchor": it.v >= 0 ? "start" : "end" }, compact(it.v)));
+    }),
+    svg("line", { x1: zero, x2: zero, y1: 0, y2: H, class: "grid", "stroke-width": 1 }));
+  return [node, total > items.length ? h("div", { class: "cap" }, `Top ${items.length} of ${total} by ${spec.y.name}.`) : null];
+}
+function lineChart(spec, rows) {
+  const pts = rows.map(r => ({ t: String(r[spec.x.name]), v: r[spec.y.name] })).filter(p => typeof p.v === "number").sort((a, b) => a.t < b.t ? -1 : a.t > b.t ? 1 : 0);
+  if (pts.length < 2) throw new Error("too few points");
+  const W = 640, H = 240, L = 58, R = 14, T = 12, B = 30;
+  const lo = Math.min(0, ...pts.map(p => p.v)), hi = Math.max(...pts.map(p => p.v));
+  const ticks = niceTicks(lo, hi), yMax = ticks[ticks.length - 1], yMin = ticks[0];
+  const X = i => L + (i / (pts.length - 1)) * (W - L - R), Y = v => T + (1 - (v - yMin) / (yMax - yMin || 1)) * (H - T - B);
+  const label = t => spec.x.kind === "datetime" ? t.replace("T", " ").slice(0, 16) : t;
+  const idx = [...new Set([0, Math.floor((pts.length - 1) / 2), pts.length - 1])];
+  return svg("svg", { viewBox: `0 0 ${W} ${H}`, role: "img", "aria-label": `Line chart of ${spec.y.name} over ${spec.x.name}` },
+    ticks.map(t => svg("g", { class: "axis" }, svg("line", { x1: L, x2: W - R, y1: Y(t), y2: Y(t), class: "grid" }), svg("text", { x: L - 6, y: Y(t) + 4, "text-anchor": "end" }, compact(t)))),
+    idx.map(i => svg("g", { class: "axis" }, svg("text", { x: X(i), y: H - 8, "text-anchor": i === 0 ? "start" : i === pts.length - 1 ? "end" : "middle" }, label(pts[i].t)))),
+    svg("polyline", { points: pts.map((p, i) => `${X(i)},${Y(p.v)}`).join(" "), fill: "none", stroke: PALETTE[0], "stroke-width": 2, "stroke-linejoin": "round" }),
+    pts.length <= 60 ? pts.map((p, i) => svg("circle", { cx: X(i), cy: Y(p.v), r: 3, fill: PALETTE[0] }, svg("title", {}, `${label(p.t)}: ${fmt(spec.y, p.v)}`))) : null);
+}
+function donutChart(spec, rows) {
+  const items = rows.map(r => ({ label: String(r[spec.label.name] ?? "null"), v: r[spec.y.name] })).filter(i => typeof i.v === "number" && i.v > 0);
+  const total = items.reduce((a, i) => a + i.v, 0), R = 62, C = 2 * Math.PI * R;
+  let off = 0;
+  const arcs = items.map((it, k) => {
+    const len = (it.v / total) * C, a = svg("circle", { cx: 90, cy: 90, r: R, fill: "none", stroke: PALETTE[k % 6], "stroke-width": 26,
+      "stroke-dasharray": `${len} ${C - len}`, "stroke-dashoffset": -off, transform: "rotate(-90 90 90)" }, svg("title", {}, `${it.label}: ${fmt(spec.y, it.v)}`));
+    off += len; return a;
+  });
+  const node = svg("svg", { viewBox: "0 0 180 180", role: "img", style: "max-width:180px", "aria-label": `Donut chart of ${spec.y.name} by ${spec.label.name}` }, arcs);
+  const legend = h("div", { class: "legend" }, items.map((it, k) => h("div", {}, h("i", { style: `background:${PALETTE[k % 6]}` }), `${clip(it.label, 30)} · ${fmt(spec.y, it.v)} (${Math.round(it.v / total * 100)}%)`)));
+  return [node, legend];
+}
+function scatterChart(spec, rows) {
+  const pts = rows.map(r => ({ x: r[spec.x.name], y: r[spec.y.name] })).filter(p => typeof p.x === "number" && typeof p.y === "number");
+  if (pts.length < 3) throw new Error("too few points");
+  const W = 640, H = 260, L = 58, R = 14, T = 12, B = 34;
+  const tx = niceTicks(Math.min(...pts.map(p => p.x)), Math.max(...pts.map(p => p.x))), ty = niceTicks(Math.min(...pts.map(p => p.y)), Math.max(...pts.map(p => p.y)));
+  const X = v => L + (v - tx[0]) / (tx[tx.length - 1] - tx[0] || 1) * (W - L - R), Y = v => T + (1 - (v - ty[0]) / (ty[ty.length - 1] - ty[0] || 1)) * (H - T - B);
+  return svg("svg", { viewBox: `0 0 ${W} ${H}`, role: "img", "aria-label": `Scatter plot of ${spec.y.name} against ${spec.x.name}` },
+    ty.map(t => svg("g", { class: "axis" }, svg("line", { x1: L, x2: W - R, y1: Y(t), y2: Y(t), class: "grid" }), svg("text", { x: L - 6, y: Y(t) + 4, "text-anchor": "end" }, compact(t)))),
+    tx.map(t => svg("g", { class: "axis" }, svg("text", { x: X(t), y: H - 16, "text-anchor": "middle" }, compact(t)))),
+    svg("text", { class: "val", x: (L + W - R) / 2, y: H - 2, "text-anchor": "middle" }, `${spec.x.name} →  (vertical: ${spec.y.name})`),
+    pts.map(p => svg("circle", { cx: X(p.x), cy: Y(p.y), r: 4, fill: PALETTE[0], "fill-opacity": .75 }, svg("title", {}, `${fmt(spec.x, p.x)}, ${fmt(spec.y, p.y)}`))));
+}
+function buildChart(spec, rows) {
+  const body = { bar: barChart, line: lineChart, donut: donutChart, scatter: scatterChart }[spec.type](spec, rows);
+  return h("div", { class: "card chart" }, body);
+}
+
+function renderAnswer(res, question) {
   const rows = res.results || [], cols = rows.length ? Object.keys(rows[0]) : [];
+  const infos = describeColumns(cols, rows), byName = Object.fromEntries(infos.map(i => [i.name, i]));
   const parts = [];
+  if (res.summary) parts.push(h("p", { class: "summary" }, res.summary));
+  if (res.contextQuestion)
+    parts.push(h("p", { class: "meta ctx" }, `↪ Understood as a follow-up to: “${clip(res.contextQuestion, 90)}”`,
+      h("button", { class: "linkbtn", type: "button", onclick: () => ask(question, { fresh: true }) }, "Not a follow-up? Ask on its own")));
   parts.push(h("p", { class: "meta" }, `${res.rowCount} ${res.rowCount === 1 ? "row" : "rows"} · ${res.executionTimeMs} ms`));
+  if (res.maskedColumns && res.maskedColumns.length)
+    parts.push(h("p", { class: "meta", title: "Ask an administrator for access to see the real values." },
+      `🔒 Personal data hidden: ${res.maskedColumns.join(", ")}`));
+
+  const table = () => h("div", { class: "card tablewrap" }, h("table", {},
+    h("thead", {}, h("tr", {}, infos.map(i => h("th", { class: i.kind === "number" ? "num" : "" }, i.name)))),
+    h("tbody", {}, rows.map(r => h("tr", {}, infos.map(i => h("td", { class: i.kind === "number" ? "num" : "", title: typeof r[i.name] === "string" ? r[i.name] : "" }, cellNode(i, r[i.name]))))))));
+
   if (!rows.length) parts.push(h("div", { class: "card big" }, h("div", { class: "k" }, "No rows matched.")));
   else if (rows.length === 1 && cols.length === 1)
-    parts.push(h("div", { class: "card big" }, h("div", { class: "v" }, cell(rows[0][cols[0]])), h("div", { class: "k" }, cols[0])));
-  else parts.push(h("div", { class: "card tablewrap" }, h("table", {},
-    h("thead", {}, h("tr", {}, cols.map(c => h("th", { class: isNum(rows[0][c]) ? "num" : "" }, c)))),
-    h("tbody", {}, rows.map(r => h("tr", {}, cols.map(c => h("td", { class: isNum(r[c]) ? "num" : "", title: typeof r[c] === "string" ? r[c] : "" }, cell(r[c])))))))));
+    parts.push(h("div", { class: "card big" }, h("div", { class: "v" }, fmt(infos[0], rows[0][cols[0]])), h("div", { class: "k" }, cols[0])));
+  else {
+    let chart = null;
+    try { const spec = pickChart(infos, rows); chart = spec ? buildChart(spec, rows) : null; } catch { chart = null; }   // any mismatch: just the table
+    const tbl = table();
+    if (!chart) parts.push(tbl);
+    else {
+      const bChart = h("button", { type: "button", "aria-pressed": "true" }, "Chart"), bTable = h("button", { type: "button", "aria-pressed": "false" }, "Table");
+      const holder = h("div", {}, chart);
+      const show = which => { holder.replaceChildren(which === "chart" ? chart : tbl);
+        bChart.setAttribute("aria-pressed", which === "chart"); bTable.setAttribute("aria-pressed", which === "table"); };
+      bChart.addEventListener("click", () => show("chart")); bTable.addEventListener("click", () => show("table"));
+      parts.push(h("div", { class: "seg", role: "group", "aria-label": "View" }, bChart, bTable), holder);
+    }
+  }
 
   const copy = h("button", { class: "ghost", type: "button" }, "Copy SQL");
   copy.addEventListener("click", async () => { await navigator.clipboard?.writeText(res.sql); copy.textContent = "Copied"; setTimeout(() => copy.textContent = "Copy SQL", 1500); });
   const actions = [h("details", {}, h("summary", {}, "Show SQL"), h("pre", {}, res.sql), h("div", { class: "actions" }, copy))];
   if (rows.length) actions.push(h("button", { class: "ghost", type: "button", onclick: () => downloadCsv(cols, rows) }, "Download CSV"));
+  actions.push(feedbackBox(res, question));
   parts.push(h("div", { class: "actions" }, actions));
   return parts;
+}
+
+// ── feedback: every answer can be rated; ratings carry the question, SQL and schema version ──
+function feedbackBox(res, question) {
+  const box = h("div", { class: "feedback" });
+  const send = async (rating, correction) => {
+    try {
+      const r = await fetch("/api/feedback", { method: "POST", headers: { "Content-Type": "application/json", "X-Api-Key": state.key },
+        body: JSON.stringify({ question, sql: res.sql, rating, correction: correction || null, schemaVersion: res.schemaVersion || null, model: res.model || null }) });
+      if (!r.ok) throw new Error();
+      box.replaceChildren("Thanks, that helps improve the answers.");
+    } catch { box.replaceChildren(h("span", { class: "err" }, "Could not save the rating."), " "); box.append(start()); }
+  };
+  const start = () => h("span", {}, "Was this right? ",
+    h("button", { class: "ghost", type: "button", onclick: () => send("correct") }, "👍 Correct"), " ",
+    h("button", { class: "ghost", type: "button", onclick: wrong }, "👎 Wrong"));
+  const wrong = () => {
+    const text = h("textarea", { maxlength: "4000", placeholder: "Optional: what should it have shown? Plain words or the right SQL.", "aria-label": "What should it have shown?" });
+    box.replaceChildren(h("div", { class: "fbform" }, text, h("div", { class: "actions" },
+      h("button", { class: "ghost", type: "button", onclick: () => send("wrong", text.value.trim()) }, "Send"),
+      h("button", { class: "ghost", type: "button", onclick: () => box.replaceChildren(start()) }, "Cancel"))));
+    text.focus();
+  };
+  box.append(start());
+  return box;
 }
 function downloadCsv(cols, rows) {
   // A leading = + - @ makes spreadsheets treat a cell as a formula: neutralise it.
@@ -308,7 +508,8 @@ async function httpError(res) {
   } catch { return { status: res.status, message: `Request failed (${res.status}).` }; }
 }
 
-async function ask(question) {
+async function ask(question, opts = {}) {
+  if (opts.fresh) state.history = [];
   addUser(question);
   const bot = addBot();
   bot.status("Sending…");
@@ -318,7 +519,7 @@ async function ask(question) {
     const res = await fetch("/api/query/stream", {
       method: "POST", signal: ctrl.signal,
       headers: { "Content-Type": "application/json", Accept: "text/event-stream", "X-Api-Key": state.key },
-      body: JSON.stringify({ question }),
+      body: JSON.stringify({ question, history: state.history }),
     });
     if (!res.ok) throw Object.assign(new Error(), await httpError(res));
     let finished = false;
@@ -354,7 +555,7 @@ function submit(text) {
 $("composer").addEventListener("submit", e => { e.preventDefault(); state.running ? state.abort?.abort() : submit(input.value); });
 input.addEventListener("input", autosize);
 input.addEventListener("keydown", e => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); if (!state.running) submit(input.value); } });
-$("clear-btn").addEventListener("click", () => { if (state.running) state.abort?.abort(); log.replaceChildren(); renderEmpty(); });
+$("clear-btn").addEventListener("click", () => { if (state.running) state.abort?.abort(); state.history = []; log.replaceChildren(); renderEmpty(); });
 
 (async function init() {
   renderEmpty(); checkHealth(); setInterval(checkHealth, 60000);
