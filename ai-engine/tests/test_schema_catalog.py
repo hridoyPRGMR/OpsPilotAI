@@ -1,4 +1,5 @@
 from opspilot_ai_engine.contracts import ColumnInfo, Relationship, TableInfo
+from opspilot_ai_engine.dialects.postgres import PostgresDialect
 from opspilot_ai_engine.schema_catalog import build_graph, build_semantic_document
 
 
@@ -51,7 +52,7 @@ def test_semantic_document_contains_columns_relationships_keywords() -> None:
 
 
 def test_quote_ident_quotes_mixed_case_and_reserved_words():
-    from opspilot_ai_engine.schema_catalog import quote_ident
+    quote_ident = PostgresDialect("postgresql://never-used/none").quote_ident
 
     assert quote_ident("bookings") == "bookings"
     assert quote_ident("Bookings") == '"Bookings"'
@@ -202,7 +203,7 @@ def test_value_hints_describe_code_columns_but_not_keys_pii_or_partial_lists() -
         ("Bookings", "UserId", ["1", "2"], [0.5, 0.5]),  # a key
         ("Bookings", "Kind", ["a@b.com", "c"], [0.5, 0.5]),  # looks like an address
     ]
-    apply_value_hints([table], stats, ["*phone*"])
+    apply_value_hints([table], stats, ["*phone*"], PostgresDialect.code_types)
     by = {c.name: c.values for c in table.columns}
     assert by["Status"] == ["0 (50%)", "1 (30%)", "2 (20%)"]
     assert by["Phone"] == by["Note"] == by["UserId"] == by["Kind"] == []

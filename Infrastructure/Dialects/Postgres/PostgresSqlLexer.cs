@@ -1,13 +1,13 @@
 using System.Text;
 
-namespace OpsPilotAI.Features.Query.Services;
+namespace OpsPilotAI.Infrastructure.Dialects.Postgres;
 
 /// <summary>
 /// Just enough PostgreSQL lexing to scan a query for keywords and function calls without being
 /// fooled by text that is data: string literals, quoted identifiers, dollar-quoted strings and
 /// comments. A value such as <c>WHERE status = 'delete'</c> must not look like a DELETE.
 /// </summary>
-public static class SqlLexer
+public static class PostgresSqlLexer
 {
     /// <summary>
     /// Returns the SQL with string literals and comments blanked out (replaced by spaces). Quoted

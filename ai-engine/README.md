@@ -1,15 +1,16 @@
 # opspilot-ai-engine
 
-The intelligence layer of [OpsPilotAI](../README.md): a FastAPI microservice that turns a natural-language question into a safe, read-only PostgreSQL query.
+The intelligence layer of [OpsPilotAI](../README.md): a FastAPI microservice that turns a natural-language question into a safe, read-only SQL query for your database (PostgreSQL today; see [Dialects](#dialects)).
 
 It owns **schema retrieval** and **LLM orchestration**. It does **not** authenticate end users, rate limit, or execute generated SQL. The OpsPilotAI .NET gateway handles those, and it is the only intended caller.
 
 ```
 .NET gateway ──X-Engine-Key──▶ opspilot-ai-engine
-                               ├─ schema_catalog  information_schema → tables, FKs, inferred *_id links → semantic docs
+                               ├─ schema_catalog  the dialect reads tables and FKs → inferred *_id links → semantic docs
                                ├─ retrieval       embeddings (OpenAI-compatible) → local state file (cosine scan) → top-K
                                ├─ generation      prompt → LLM JSON output → validate → self-correct retry
-                               └─ sql_safety      single statement, SELECT/WITH only, write keywords blocked
+                               ├─ dialects/       everything database specific: connection, introspection, SQL guard, statistics, EXPLAIN
+                               └─ sql_safety      what every guard shares: SqlPolicy, GuardResult, masking helpers
 ```
 
 ## How generation works
@@ -69,7 +70,9 @@ Environment variables (or `ai-engine/.env` when run outside Docker). In Docker, 
 | `ENGINE_API_KEY` | (required) | Shared secret with the gateway (`AiEngine:ApiKey`), min 16 chars |
 | `DATABASE_URL` | `postgresql://postgres:your-password@localhost:5432/yourdb` | Your database, **read only** (no extension, nothing created in it): introspection and statistics. URL or `host=... dbname=...` form |
 | `STATE_PATH` | `opspilot-state.sqlite` | The engine's own memory: schema index, verified examples, learned definitions. Keep it on a volume (Compose does) so a restart does not pay for embeddings again |
-| `DB_SCHEMA` | `public` | Schema to introspect |
+| `DB_SCHEMA` | (the dialect's own: `public`, `main`) | Schema to introspect |
+| `DB_DIALECT` | `postgresql` | `postgresql` or `sqlite` (a data file: `DATABASE_URL=sqlite:////path/data.sqlite`) |
+| `FILE_IMPORT` / `FILE_IMPORT_MAX_MB` | `false` / `50` | SQLite only: allow `POST /v1/data/import` (CSV / Excel into tables of the file). Switch on only for a file OpsPilot manages: it is the one place the engine writes. An upload is refused for any other file |
 | `LLM_BASE_URL` / `LLM_API_KEY` / `LLM_MODEL` | `http://localhost:8080/v1` / `local-dev-key` / `qwen2.5-coder` | Any OpenAI-compatible chat server |
 | `LLM_TEMPERATURE` / `LLM_MAX_TOKENS` | `0.0` / `512` | |
 | `LLM_TIMEOUT_SECONDS` / `LLM_MAX_ATTEMPTS` | `300` / `2` | Attempts include self-correction retries |
@@ -114,4 +117,10 @@ uv run ruff check .
 uv run ruff format .
 ```
 
-The SQL keyword blocklist in `sql_safety.py` mirrors `SqlValidatorService` in the .NET gateway. Keep the two in sync.
+The function rules in `dialects/postgres/guard.py` mirror `PostgresSqlValidator` in the .NET gateway (`Infrastructure/Dialects/Postgres/`). Keep the two in sync.
+
+## Dialects
+
+Everything that depends on which database you have sits behind `dialects.base.Dialect`: opening the connection, reading the schema and column statistics, quoting a name, the SQL guard (each database needs its own parser), the model's syntax rule and the "top row with ties" wording, the health and `EXPLAIN` reports, and the one-time legacy import. The rest of the engine takes a `Dialect` and never imports a driver; `tests/test_architecture.py` fails the build if a driver, a SQL parser, a catalog query or a concrete dialect shows up outside `dialects/`.
+
+Set `DB_DIALECT` (`postgresql` by default, or `sqlite`; `dialects/sqlite/` holds the second one: sqlglot guard re-checked by SQLite's own compiler under an authorizer, importer, health and plan; `tests/test_guard_contract.py` runs one guard suite against every dialect). A new dialect is a package under `dialects/`, a subclass of `Dialect` and a line in `create_dialect`; `tests/test_dialects.py` shows the contract with a made-up second dialect (different quoting and syntax rule) and checks that nothing PostgreSQL-shaped reaches its prompt.

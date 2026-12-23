@@ -10,7 +10,7 @@ from typing import Any, Self
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from pydantic.alias_generators import to_camel
 
-from opspilot_ai_engine.sql_safety import assert_read_only, normalize_sql
+from opspilot_ai_engine.sql_safety import normalize_sql
 
 MIN_CONFIDENCE = 0.70
 
@@ -208,6 +208,42 @@ class SuggestResponse(ApiModel):
     questions: list[str]
 
 
+class SetupStatusResponse(ApiModel):
+    """What is true right now, for the setup assistant. Nothing here is a secret or a row of data."""
+
+    database_ok: bool
+    # A short, safe description of why the database could not be used (no host, user or password), else None.
+    database_error: str | None = None
+    schema_name: str
+    tables_visible: int
+    tables_indexed: int
+    llm_model: str
+    fallback_model: str | None = None
+    embedding_model: str
+    embedding_dimensions: int
+    learned_examples: int = 0
+    learned_terms: int = 0
+    # Which database engine this is, and whether it takes uploaded CSV / Excel files (a file the service manages).
+    dialect: str = "postgresql"
+    accepts_files: bool = False
+
+
+class ImportedTableItem(ApiModel):
+    name: str
+    rows: int
+    columns: list[str]
+    source: str
+    note: str | None = None
+
+
+class ImportResponse(ApiModel):
+    tables: list[ImportedTableItem]
+    # The tables are usable at once; "indexed" says whether the schema index was rebuilt too (it needs the embedding
+    # model, which can be briefly unavailable). If not, the next question rebuilds it.
+    indexed: bool
+    index_note: str | None = None
+
+
 class QueryPlanRequest(ApiModel):
     sql: str = Field(min_length=1, max_length=20_000)
     allowed_tables: list[str] | None = None
@@ -304,7 +340,7 @@ class SqlDraft(BaseModel):
     @field_validator("sql_query", mode="before")
     @classmethod
     def clean_sql(cls, raw: str | None) -> str:
-        return normalize_sql(raw or "")
+        return normalize_sql(raw or "").rstrip(";").strip()
 
     @field_validator("clarification_question", mode="before")
     @classmethod
@@ -325,7 +361,7 @@ class SqlDraft(BaseModel):
         if self.intent == "performance":
             # About the speed of a search. The SQL is only used to read its plan, and only when the user described
             # a search that has not been run yet (otherwise the gateway uses the latest query of the conversation).
-            self.sql_query = assert_read_only(self.sql_query) if self.sql_query.strip() else ""
+            # Whether it is safe to read is the guard's decision (it needs the database's own parser); see the generator.
             return self
         if self.clarification_needed:
             if not (self.clarification_question or "").strip():
@@ -341,7 +377,6 @@ class SqlDraft(BaseModel):
             )
         if not self.tables_used:
             raise ValueError("tables_used must list at least one table.")
-        self.sql_query = assert_read_only(self.sql_query)  # raises UnsafeSqlError (ValueError)
         return self
 
 

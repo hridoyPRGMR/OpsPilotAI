@@ -21,14 +21,16 @@ services:
     restart: unless-stopped
     environment:
       ENGINE_API_KEY:    "${ENGINE_API_KEY:?Set ENGINE_API_KEY in .env}"
+      # A server database is described by TARGET_DB_* below. A data file (SQLite) is described by DATABASE_URL instead,
+      # and then none of TARGET_DB_* is needed. See "Your data is a file" in .env.example.
       DATABASE_URL: >-
-        host=${TARGET_DB_HOST:-host.docker.internal}
+        ${DATABASE_URL:-host=${TARGET_DB_HOST:-host.docker.internal}
         port=${TARGET_DB_PORT:-5432}
         dbname=${TARGET_DB_NAME:?Set TARGET_DB_NAME in .env}
         user=${QUERY_DB_USER:-${TARGET_DB_USER:?Set TARGET_DB_USER in .env}}
         password=${QUERY_DB_PASSWORD:-${TARGET_DB_PASSWORD:?Set TARGET_DB_PASSWORD in .env}}
-        sslmode=${TARGET_DB_SSLMODE:-prefer}
-      DB_SCHEMA:          "${TARGET_DB_SCHEMA:-public}"
+        sslmode=${TARGET_DB_SSLMODE:-prefer}}
+      DB_SCHEMA:          "${TARGET_DB_SCHEMA:-}"   # empty = the database's own default (public for PostgreSQL)
       # Local servers by default; point these at any hosted OpenAI-compatible API instead.
       LLM_BASE_URL:         "${LLM_BASE_URL:-http://host.docker.internal:8080/v1}"
       LLM_API_KEY:          "${LLM_API_KEY:-local-dev-key}"
@@ -55,9 +57,15 @@ services:
       RETRIEVAL_JOIN_BRIDGES: "${RETRIEVAL_JOIN_BRIDGES:-3}"
       # The engine's own memory (schema index, verified examples, glossary). Your database is only read.
       STATE_PATH:           /data/state.sqlite
+      DB_DIALECT:           "${DB_DIALECT:-postgresql}"
+      # Uploading CSV / Excel files into a data file the engine manages (SQLite only; off unless you turn it on).
+      FILE_IMPORT:          "${FILE_IMPORT:-false}"
+      FILE_IMPORT_MAX_MB:   "${FILE_IMPORT_MAX_MB:-50}"
     volumes:
       - ./config:/app/config:ro
       - engine-state:/data
+      # Where uploaded data lives. Only used in file mode; the engine is the only service that can write it.
+      - data-files:/files
     extra_hosts:
       - "host.docker.internal:host-gateway"
     expose:
@@ -78,13 +86,15 @@ services:
       # The gateway runs the generated SQL, so give it a read-only user (QUERY_DB_USER). It defaults
       # to the TARGET_DB_* user, which works but is flagged in the logs and in /healthz if it is
       # a superuser or can write. The AI engine uses the same user: it only reads your database too.
+      Database__Dialect: "${DB_DIALECT:-postgresql}"
       ConnectionStrings__DefaultConnection: >-
-        Host=${TARGET_DB_HOST:-host.docker.internal};
+        ${GATEWAY_DB_CONNECTION:-Host=${TARGET_DB_HOST:-host.docker.internal};
         Port=${TARGET_DB_PORT:-5432};
         Database=${TARGET_DB_NAME:?Set TARGET_DB_NAME in .env};
         Username=${QUERY_DB_USER:-${TARGET_DB_USER:?Set TARGET_DB_USER in .env}};
         Password=${QUERY_DB_PASSWORD:-${TARGET_DB_PASSWORD:?Set TARGET_DB_PASSWORD in .env}};
-        SSL Mode=${TARGET_DB_SSLMODE:-prefer}
+        SSL Mode=${TARGET_DB_SSLMODE:-prefer}}
+      Upload__MaxMb: "${FILE_IMPORT_MAX_MB:-50}"
       AiEngine__BaseUrl: "http://ai-engine:8000"
       AiEngine__ApiKey:  "${ENGINE_API_KEY:?Set ENGINE_API_KEY in .env}"
       Authentication__ApiKeys__0__ClientId: "${OPSPILOT_CLIENT_ID:-default}"
@@ -112,8 +122,11 @@ services:
       - app-logs:/app/logs
       # Saved questions and boards.
       - app-data:/app/data
+      # The data file in file mode, read-only: the gateway never writes your data.
+      - data-files:/files:ro
 
 volumes:
   app-logs:
   app-data:
   engine-state:
+  data-files:

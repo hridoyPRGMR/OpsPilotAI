@@ -76,16 +76,16 @@ def test_sql_case_requires_gold() -> None:
         GoldenCase(id="x", question="how many?", category="single_table", expect="sql")
 
 
-def test_gold_sql_must_be_read_only() -> None:
-    with pytest.raises(ValueError, match="Unsafe"):
-        GoldenCase(
-            id="x",
-            question="drop it",
-            category="single_table",
-            expect="sql",
-            gold_sql="DELETE FROM film",
-            gold_tables=["film"],
-        )
+def test_gold_sql_must_pass_the_dialects_read_only_guard(tmp_path: Path, dialect) -> None:  # noqa: ANN001
+    line = json.dumps(
+        {"id": "x", "question": "drop it", "category": "single_table", "expect": "sql",
+         "gold_sql": "DELETE FROM film", "gold_tables": ["film"]}
+    )
+    path = tmp_path / "d.jsonl"
+    path.write_text(line + "\n", encoding="utf-8")
+    with pytest.raises(DatasetError, match="PostgreSQL guard"):
+        load_dataset(path, dialect)
+    assert load_dataset(path)  # without a dialect only the shape is checked
 
 
 def test_gold_sql_forbidden_for_clarify_cases() -> None:

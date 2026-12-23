@@ -86,6 +86,12 @@ class VectorStore:
         if removed:
             log.warning("Embedding dimensions changed; dropped %d stale index rows.", removed)
 
+    async def count(self) -> int:
+        rows = await asyncio.to_thread(
+            self._state.execute, "SELECT count(*) AS n FROM schema_index WHERE dims = ?", (self._dimensions,)
+        )
+        return int(rows[0]["n"])
+
     async def is_empty(self) -> bool:
         rows = await asyncio.to_thread(self._state.execute, "SELECT 1 FROM schema_index WHERE dims = ? LIMIT 1", (self._dimensions,))
         return not rows
@@ -191,6 +197,9 @@ class SchemaRetriever:
             matches = await self._with_bridges(matches, tables, extra)
         log.info("Retrieved %d schema entries (top_k=%d)", len(matches), top_k)
         return matches
+
+    async def indexed_tables(self) -> int:
+        return await self._store.count()
 
     async def _ensure_index(self) -> None:
         """The first question after an install (or a change of embedding model) builds the index itself."""

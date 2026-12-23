@@ -6,8 +6,8 @@ import random
 
 import pytest
 
+from opspilot_ai_engine.dialects.postgres.legacy import import_legacy
 from opspilot_ai_engine.learning import LocalKnowledge
-from opspilot_ai_engine.legacy_import import import_legacy
 from opspilot_ai_engine.retrieval import SchemaRetriever, VectorStore
 from opspilot_ai_engine.state import StateDb, best_matches, pack
 

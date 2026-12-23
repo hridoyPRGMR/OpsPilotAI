@@ -24,6 +24,7 @@
   nav { display: flex; align-items: center; gap: 4px; }
   nav .quiet { font-size: 13px; padding: 7px 10px; }
   nav .ghost { margin-left: 6px; }
+  nav .attention::after { content: ""; width: 7px; height: 7px; border-radius: 50%; background: var(--warn); margin-left: 2px; }
   #log { flex: 1 1 0; min-height: 0; overflow-y: auto; padding: 32px var(--gutter); display: flex; flex-direction: column; gap: 32px; scroll-behavior: smooth;
          scrollbar-width: thin; scrollbar-color: #262A30 transparent; }
   #log::-webkit-scrollbar { width: 6px; } #log::-webkit-scrollbar-track { background: transparent; }
@@ -95,6 +96,7 @@
   <header>
     <div class="brand"><span class="logo"></span><span>OpsPilot AI</span><span id="health" class="pill" title="Gateway and AI engine status">checking…</span></div>
     <nav>
+      <a class="quiet" id="setup-link" href="../setup/" hidden>Setup</a>
       <a class="quiet" href="../boards/">Library</a>
       <button class="quiet" id="key-btn" type="button">API key</button>
       <button class="ghost" id="clear-btn" type="button">New chat</button>
@@ -190,13 +192,28 @@ $("key-form").addEventListener("submit", async e => {
     const res = await fetch("/api/session", { headers: { "X-Api-Key": candidate }, signal: ctrl.signal });
     if (res.status === 401) { $("key-err").textContent = "That key was not accepted."; return; }
     if (!res.ok) { $("key-err").textContent = `The server answered ${res.status}. Try again.`; return; }
-    state.canCurate = !!(await res.json().catch(() => ({}))).canCurate;
+    const session = await res.json().catch(() => ({}));
+    state.canCurate = !!session.canCurate; offerSetup(session);
     state.key = candidate; sessionStorage.setItem(KEY_STORE, candidate);
     $("key-err").textContent = ""; dialog.close(); input.focus();
     loadTables();                                   // in the background: the UI is usable immediately
   } catch (e) { $("key-err").textContent = e.name === "AbortError" ? "The server did not answer in time." : "Could not reach the server."; }
   finally { clearTimeout(timer); $("key-ok").disabled = false; }
 });
+
+// Operators get a Setup link; a dot on it says something needs attention (read from the same checklist the page shows).
+async function offerSetup(session) {
+  const link = $("setup-link");
+  link.hidden = !session.isOperator;
+  if (!session.isOperator) return;
+  try {
+    const res = await fetch("/api/setup", { headers: { "X-Api-Key": state.key } });
+    const body = res.ok ? await res.json() : null;
+    const bad = body && body.checks.some(c => c.state !== "ok");
+    link.classList.toggle("attention", !!bad);
+    link.title = bad ? "Something needs attention" : "Everything is set up";
+  } catch { /* the link still works */ }
+}
 
 // Table names only feed the example chips, so a slow or broken engine/database must never block the UI.
 async function loadTables() {
@@ -460,7 +477,7 @@ $("clear-btn").addEventListener("click", () => { if (state.running) state.abort?
   renderEmpty(); checkHealth(); setInterval(checkHealth, 60000);
   if (state.key) {
     loadTables();
-    fetch("/api/session", { headers: { "X-Api-Key": state.key } }).then(r => r.ok ? r.json() : {}).then(j => { state.canCurate = !!j.canCurate; }).catch(() => {});
+    fetch("/api/session", { headers: { "X-Api-Key": state.key } }).then(r => r.ok ? r.json() : {}).then(j => { state.canCurate = !!j.canCurate; offerSetup(j); }).catch(() => {});
   } else askKey();
 })();
 </script>

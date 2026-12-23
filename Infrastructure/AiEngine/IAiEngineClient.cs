@@ -16,6 +16,15 @@ public interface IAiEngineClient
         CancellationToken cancellationToken = default, string? failedSql = null, string? failedError = null);
 
     /// <summary>Starter questions for the chat's first screen, written by the model from the schema alone (never data).</summary>
+    Task<EngineSetupStatus> SetupStatusAsync(CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Hands an uploaded CSV / Excel file to the engine, which turns it into tables of the data file it manages.
+    /// Throws <see cref="UploadRejectedException"/> when the file is the problem (unreadable, too big, a table clash),
+    /// with a message written for the person who uploaded it.
+    /// </summary>
+    Task<EngineImportResult> ImportFileAsync(string filename, byte[] content, bool replace, CancellationToken cancellationToken = default);
+
     Task<IReadOnlyList<string>> SuggestQuestionsAsync(ClientProfile profile, CancellationToken cancellationToken = default);
 
     /// <summary>Applies the engine's SQL guard (one SELECT, table list, PII rules) to SQL not written by the model.</summary>

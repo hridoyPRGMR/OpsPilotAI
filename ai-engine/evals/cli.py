@@ -24,26 +24,34 @@ BASELINE_PATH = Path(__file__).parent / "baseline.json"
 @asynccontextmanager
 async def _open_engine() -> AsyncIterator[tuple[Any, Any, Any]]:
     # Imported lazily so `gate` and `validate-dataset --offline` need no database settings.
-    from psycopg_pool import AsyncConnectionPool
-
     from opspilot_ai_engine.config import get_settings
+    from opspilot_ai_engine.dialects import create_dialect
     from opspilot_ai_engine.main import build_engine
+    from opspilot_ai_engine.state import StateDb
 
     # Settings requires the gateway secret even though the HTTP layer is not used here.
     os.environ.setdefault("ENGINE_API_KEY", "eval-harness-key-0123456789")
     settings = get_settings()
-    pool = AsyncConnectionPool(
-        settings.database_url, min_size=1, max_size=settings.db_pool_max_size, open=False
-    )
-    await pool.open(wait=True, timeout=15)
+    dialect = create_dialect(settings.db_dialect, settings.database_url, pool_max=settings.db_pool_max_size)
+    await dialect.open()
+    # The harness measures the model, so it never reads or writes the engine's learned state.
+    state = StateDb(":memory:")
     try:
-        yield settings, build_engine(settings, pool), pool
+        yield settings, build_engine(settings, dialect, state), dialect
     finally:
-        await pool.close()
+        await dialect.close()
+        state.close()
+
+
+def _guard_dialect() -> Any:
+    """The dialect whose guard checks the gold queries. It never connects, so it works without a database."""
+    from opspilot_ai_engine.dialects import create_dialect
+
+    return create_dialect(os.environ.get("DB_DIALECT", "postgresql"), "unused://offline")
 
 
 def _run_async(coro: Coroutine[Any, Any, int]) -> int:
-    # psycopg's async driver needs a selector loop on Windows (same as the engine's entry point).
+    # the database driver's async mode needs a selector loop on Windows (same as the engine's entry point).
     if sys.platform == "win32":
         return asyncio.run(coro, loop_factory=asyncio.SelectorEventLoop)
     return asyncio.run(coro)
@@ -53,7 +61,7 @@ def _run_async(coro: Coroutine[Any, Any, int]) -> int:
 
 
 async def _validate(args: argparse.Namespace) -> int:
-    cases = load_dataset(args.dataset)
+    cases = load_dataset(args.dataset, _guard_dialect())
     print(f"{len(cases)} cases parsed OK (dataset {fingerprint(args.dataset)}).")
     by_expect: dict[str, int] = {}
     for c in cases:
@@ -63,9 +71,9 @@ async def _validate(args: argparse.Namespace) -> int:
         return 0
 
     problems = 0
-    async with _open_engine() as (_, engine, pool):
+    async with _open_engine() as (_, engine, dialect):
         known = {t.table_name.lower() for t in (await engine.catalog.snapshot()).tables}
-        executor = ReadOnlyExecutor(pool)
+        executor = ReadOnlyExecutor(dialect)
         for case in cases:
             for table in case.gold_tables:
                 if table.lower() not in known:
@@ -97,11 +105,11 @@ async def _run(args: argparse.Namespace) -> int:
         print("No cases match the filters.", file=sys.stderr)
         return 2
 
-    async with _open_engine() as (settings, engine, pool):
+    async with _open_engine() as (settings, engine, dialect):
         runner = EvalRunner(
             engine.retriever,
             engine.generator if args.mode == "e2e" else None,
-            ReadOnlyExecutor(pool) if args.mode == "e2e" else None,
+            ReadOnlyExecutor(dialect) if args.mode == "e2e" else None,
             mode=args.mode,
             concurrency=args.concurrency,
             prompt_top_k=settings.retrieval_top_k,

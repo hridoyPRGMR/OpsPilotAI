@@ -41,6 +41,7 @@ PostgreSQL integration tests and the e2e run need a pgvector PostgreSQL with `sc
 
 ## Conventions
 
+- Anything that depends on which database engine it is (driver, SQL parser, catalog queries, quoting, syntax wording) goes in a dialect: `ai-engine/src/opspilot_ai_engine/dialects/<name>/` and `Infrastructure/Dialects/<name>/`. Shared code takes the interface. `ai-engine/tests/test_architecture.py` and `ArchitectureTests.cs` fail the build otherwise.
 - Tests go with the change. Engine in `ai-engine/tests/`, gateway in `tests/OpsPilotAI.Tests/`, cross-service behaviour in `scripts/e2e/`.
 - Docs and code are in English. Update the README "Security" or API sections when behaviour users see changes.
 - Windows quirk: the engine's async PostgreSQL driver needs a selector event loop (`scripts/e2e/run_e2e.py` shows the launcher). Docker/Linux is unaffected.

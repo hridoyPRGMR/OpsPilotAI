@@ -1,3 +1,4 @@
+using OpsPilotAI.Infrastructure.Dialects.Postgres;
 using System.Security.Claims;
 using Microsoft.Extensions.Options;
 using OpsPilotAI.Infrastructure.Security;

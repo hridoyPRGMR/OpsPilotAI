@@ -15,10 +15,7 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 from openai import AsyncOpenAI
-from psycopg import OperationalError
-from psycopg_pool import AsyncConnectionPool, PoolTimeout
 
-from opspilot_ai_engine.analysis import database_health, explain_query
 from opspilot_ai_engine.config import Settings, get_settings
 from opspilot_ai_engine.contracts import (
     CheckSqlRequest,
@@ -33,19 +30,23 @@ from opspilot_ai_engine.contracts import (
     HealthFindingItem,
     HealthReportResponse,
     HealthRequest,
+    ImportedTableItem,
+    ImportResponse,
     IndexResult,
     PromptPreview,
     QueryPlanRequest,
     Relationship,
     SchemaMatch,
+    SetupStatusResponse,
     SuggestRequest,
     SuggestResponse,
     TableInfo,
 )
-from opspilot_ai_engine.errors import EngineError, Stage
+from opspilot_ai_engine.dialects import Dialect, create_dialect
+from opspilot_ai_engine.dialects.base import ImportNotSupported
+from opspilot_ai_engine.errors import DatabaseUnavailable, EngineError, Stage
 from opspilot_ai_engine.generation import SqlGenerator
 from opspilot_ai_engine.learning import Knowledge, LocalKnowledge
-from opspilot_ai_engine.legacy_import import import_legacy
 from opspilot_ai_engine.retrieval import Embedder, SchemaRetriever, VectorStore
 from opspilot_ai_engine.schema_catalog import SchemaCatalog
 from opspilot_ai_engine.schema_policy import SchemaNotes, SchemaVisibility, split_csv
@@ -56,14 +57,14 @@ log = logging.getLogger("opspilot_ai_engine")
 
 @dataclass(frozen=True)
 class Engine:
-    pool: AsyncConnectionPool
+    dialect: Dialect
     catalog: SchemaCatalog
     retriever: SchemaRetriever
     generator: SqlGenerator
     knowledge: Knowledge | None = None
 
 
-def build_engine(settings: Settings, pool: AsyncConnectionPool, state: StateDb) -> Engine:
+def build_engine(settings: Settings, dialect: Dialect, state: StateDb) -> Engine:
     has_fallback = bool(settings.llm_fallback_base_url and settings.llm_fallback_model)
     llm = AsyncOpenAI(
         base_url=settings.llm_base_url,
@@ -96,8 +97,8 @@ def build_engine(settings: Settings, pool: AsyncConnectionPool, state: StateDb) 
         split_csv(settings.secret_columns),
     )
     catalog = SchemaCatalog(
-        pool,
-        settings.db_schema,
+        dialect,
+        settings.db_schema or dialect.default_schema,
         settings.schema_cache_seconds,
         visibility,
         value_hints=settings.column_value_hints,
@@ -125,6 +126,7 @@ def build_engine(settings: Settings, pool: AsyncConnectionPool, state: StateDb) 
         max_attempts=settings.llm_max_attempts,
         reasoning_effort=settings.llm_reasoning_effort or None,
         max_rows=settings.max_result_rows,
+        dialect=dialect,
         default_top_k=settings.retrieval_top_k,
         fallback_llm=fallback_llm,
         fallback_model=settings.llm_fallback_model,
@@ -134,7 +136,7 @@ def build_engine(settings: Settings, pool: AsyncConnectionPool, state: StateDb) 
         examples_per_question=settings.examples_per_question,
         examples_min_score=settings.examples_min_score,
     )
-    return Engine(pool, catalog, retriever, generator, knowledge)
+    return Engine(dialect, catalog, retriever, generator, knowledge)
 
 
 @asynccontextmanager
@@ -144,18 +146,19 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         level=settings.log_level.upper(),
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
-    pool = AsyncConnectionPool(
+    dialect = create_dialect(
+        settings.db_dialect,
         settings.database_url,
-        min_size=settings.db_pool_min_size,
-        max_size=settings.db_pool_max_size,
-        open=False,
+        pool_min=settings.db_pool_min_size,
+        pool_max=settings.db_pool_max_size,
+        file_import=settings.file_import,
     )
-    # wait=False: start even if PostgreSQL is still booting; /readyz reports DB state.
-    await pool.open(wait=False)
+    # Opens without waiting: the engine starts even while the database is still booting; /readyz reports its state.
+    await dialect.open()
     state = StateDb(settings.state_path)
-    app.state.engine = build_engine(settings, pool, state)
+    app.state.engine = build_engine(settings, dialect, state)
     # In the background: the engine starts even while the database is still booting (as it always has).
-    legacy = asyncio.create_task(import_legacy(pool, state, settings.embedding_dimensions))
+    legacy = asyncio.create_task(dialect.import_legacy(state, settings.embedding_dimensions))
     log.info(
         "AI engine started (llm=%s, fallback=%s, embeddings=%s)",
         settings.llm_model,
@@ -166,7 +169,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         yield
     finally:
         legacy.cancel()
-        await pool.close()
+        await dialect.close()
         state.close()
 
 
@@ -214,11 +217,78 @@ async def suggest(body: SuggestRequest, engine: EngineDep) -> SuggestResponse:
     return SuggestResponse(questions=await engine.generator.suggest_questions(body.allowed_tables))
 
 
+@v1.get("/setup/status", response_model=SetupStatusResponse)
+async def setup_status(engine: EngineDep) -> SetupStatusResponse:
+    """For the setup assistant: can the engine use the database, what does it see, is the index built."""
+    settings = get_settings()
+    database_ok, database_error, visible = True, None, 0
+    try:
+        await engine.dialect.ping(timeout=3)
+        visible = len((await engine.catalog.snapshot()).tables)
+    except Exception as exc:  # noqa: BLE001 - any failure is reported, in words, never as a stack trace
+        database_ok, database_error = False, engine.dialect.describe_failure(exc)
+    examples = await engine.knowledge.list_examples(10_000) if engine.knowledge else []
+    terms = await engine.knowledge.list_terms() if engine.knowledge else {}
+    return SetupStatusResponse(
+        database_ok=database_ok,
+        database_error=database_error,
+        schema_name=settings.db_schema or engine.dialect.default_schema,
+        tables_visible=visible,
+        tables_indexed=await engine.retriever.indexed_tables(),
+        llm_model=settings.llm_model,
+        fallback_model=settings.llm_fallback_model or None,
+        embedding_model=settings.embedding_model,
+        embedding_dimensions=settings.embedding_dimensions,
+        learned_examples=len(examples),
+        learned_terms=len(terms),
+        dialect=engine.dialect.name,
+        accepts_files=engine.dialect.accepts_files,
+    )
+
+
+@v1.post("/data/import", response_model=ImportResponse, responses=_errors)
+async def import_data(
+    request: Request,
+    engine: EngineDep,
+    filename: Annotated[str, Query(min_length=1, max_length=200)],
+    replace: bool = False,
+) -> ImportResponse:
+    """Turn an uploaded CSV or Excel file (the raw request body) into tables of the data file the engine manages.
+
+    Only for a file database the engine manages itself (FILE_IMPORT=true); the gateway checks who may call this.
+    Cell values are never sent to a model: only table and column names are, as with any schema."""
+    limit = get_settings().file_import_max_mb << 20
+    if int(request.headers.get("content-length") or 0) > limit:
+        raise EngineError(Stage.DATA_IMPORT, f"That file is larger than the {limit >> 20} MB limit.", 413)
+    body = bytearray()
+    async for chunk in request.stream():
+        body += chunk
+        if len(body) > limit:
+            raise EngineError(Stage.DATA_IMPORT, f"That file is larger than the {limit >> 20} MB limit.", 413)
+    try:
+        created = await engine.dialect.import_file(filename, bytes(body), replace=replace)
+    except ImportNotSupported as exc:
+        raise EngineError(Stage.DATA_IMPORT, str(exc), 409) from exc
+    except FileExistsError as exc:
+        raise EngineError(Stage.DATA_IMPORT, str(exc), 409) from exc
+    except ValueError as exc:
+        raise EngineError(Stage.DATA_IMPORT, str(exc), 422) from exc
+    indexed, note = True, None
+    try:
+        await engine.retriever.rebuild_index()
+    except Exception as exc:  # noqa: BLE001 - the data is in; the index is rebuilt by the next question
+        log.warning("Imported %d table(s) but could not rebuild the schema index: %s", len(created), exc)
+        indexed, note = False, "The data is loaded. The search index will be rebuilt by your next question."
+    return ImportResponse(
+        tables=[ImportedTableItem(**t.__dict__) for t in created], indexed=indexed, index_note=note
+    )
+
+
 @v1.post("/analysis/db-health", response_model=HealthReportResponse, responses=_errors)
 async def db_health(body: HealthRequest, engine: EngineDep) -> HealthReportResponse:
-    """Index, scan and dead-row analysis of the caller's tables, from PostgreSQL's own statistics (no model)."""
+    """Index, scan and dead-row analysis of the caller's tables, from the database's own statistics (no model)."""
     visible = await engine.generator.visible_tables(body.allowed_tables)
-    report = await database_health(engine.pool, get_settings().db_schema, visible, body.growth_factor)
+    report = await engine.dialect.health(get_settings().db_schema or engine.dialect.default_schema, visible, body.growth_factor)
     return HealthReportResponse(
         summary=report.summary,
         findings=[HealthFindingItem(**f.__dict__) for f in report.findings],
@@ -233,7 +303,7 @@ async def query_plan(body: QueryPlanRequest, engine: EngineDep) -> HealthReportR
         body.sql, allowed_tables=body.allowed_tables, mask_pii=body.mask_pii
     )
     visible = await engine.generator.visible_tables(body.allowed_tables)
-    report = await explain_query(engine.pool, get_settings().db_schema, guarded.sql, visible)
+    report = await engine.dialect.explain(get_settings().db_schema or engine.dialect.default_schema, guarded.sql, visible)
     return HealthReportResponse(
         summary=report.summary,
         findings=[HealthFindingItem(**f.__dict__) for f in report.findings],
@@ -371,8 +441,7 @@ async def healthz() -> dict[str, str]:
 @app.get("/readyz", include_in_schema=False)
 async def readyz(engine: EngineDep) -> JSONResponse:
     try:
-        async with engine.pool.connection(timeout=3) as conn:
-            await conn.execute("SELECT 1")
+        await engine.dialect.ping(timeout=3)
     except Exception as exc:  # noqa: BLE001 - any failure means "not ready"
         log.warning("Readiness check failed: %s", exc)
         return JSONResponse({"status": "unavailable", "database": "down"}, status_code=503)
@@ -386,10 +455,8 @@ async def engine_error_handler(_: Request, exc: EngineError) -> JSONResponse:
     return JSONResponse(body.model_dump(by_alias=True), status_code=exc.status_code)
 
 
-@app.exception_handler(OperationalError)
-@app.exception_handler(PoolTimeout)
-async def database_error_handler(_: Request, exc: Exception) -> JSONResponse:
-    log.error("Database unavailable: %s", exc)
+@app.exception_handler(DatabaseUnavailable)
+async def database_error_handler(_: Request, exc: DatabaseUnavailable) -> JSONResponse:
     body = ErrorBody(
         error="The schema database is unavailable.", stage=Stage.SCHEMA_RETRIEVAL.value
     )

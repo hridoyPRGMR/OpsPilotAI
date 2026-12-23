@@ -27,6 +27,7 @@ from opspilot_ai_engine.contracts import (
     SchemaMatch,
     SqlDraft,
 )
+from opspilot_ai_engine.dialects.base import Dialect
 from opspilot_ai_engine.errors import EngineError, Stage
 from opspilot_ai_engine.learning import Example, Knowledge, matching_terms
 from opspilot_ai_engine.retrieval import SchemaRetriever
@@ -35,21 +36,19 @@ from opspilot_ai_engine.sql_safety import (
     GuardResult,
     SqlPolicy,
     UnsafeSqlError,
-    enforce,
-    is_ordered,
     protected_column_names,
 )
 
 log = logging.getLogger(__name__)
 
-_SYSTEM_TEMPLATE = """You are an expert PostgreSQL engineer who translates questions into SQL.
+_SYSTEM_TEMPLATE = """You are an expert {dialect} engineer who translates questions into SQL.
 
 RULES (strictly enforced):
 1. Produce ONE read-only query that starts with SELECT or WITH. Never use INSERT, UPDATE, DELETE, MERGE, DROP, ALTER, TRUNCATE, CREATE, GRANT, REVOKE, COPY, CALL, DO or SET.
-2. Do NOT add a LIMIT on your own: the system caps and counts the rows itself, so a LIMIT you add would hide that more rows exist. Use LIMIT only when the user asks for a specific number ("top 10", "the 5 latest"). For "which X has the most / least / highest / lowest" use ORDER BY ... FETCH FIRST 1 ROWS WITH TIES so that tied items are all returned. For any grouped result (GROUP BY) add ORDER BY the measure descending (or the time column ascending for a time series), so that if the result is cut off it shows the most important rows and not an arbitrary few.
+2. Do NOT add a LIMIT on your own: the system caps and counts the rows itself, so a LIMIT you add would hide that more rows exist. Use LIMIT only when the user asks for a specific number ("top 10", "the 5 latest"). For "which X has the most / least / highest / lowest" use {ties} so that tied items are all returned. For any grouped result (GROUP BY) add ORDER BY the measure descending (or the time column ascending for a time series), so that if the result is cut off it shows the most important rows and not an arbitrary few.
 3. Use ONLY the tables and columns listed in the schema below. Do not invent names.
 4. Write sql_query on a single line: no markdown, no code fences, no comments, no newlines.
-5. Use standard PostgreSQL syntax. Copy table and column names EXACTLY as written in the schema, including the double quotes: a name shown as "Bookings" must be written "Bookings" (unquoted, Postgres lowercases it and the query fails).
+5. {syntax_rule}
 6. tables_used must list every table referenced by the query.
 7. confidence_score is your confidence (0.0-1.0) that the query answers the question correctly.
 8. If the question is ambiguous or the schema lacks the needed data, set confidence_score below {min_conf:.2f}, set clarification_needed to true, put a short question for the user in clarification_question, and leave sql_query empty. Otherwise set clarification_question to an empty string.
@@ -144,6 +143,7 @@ def build_messages(
     question: str,
     matches: list[SchemaMatch],
     max_rows: int,
+    dialect: Dialect,
     *,
     glossary: str = "",
     protected: Sequence[str] = (),
@@ -161,7 +161,13 @@ def build_messages(
     if history:
         extras += _HISTORY_BLOCK.format(turns=format_history(history))
     system = _SYSTEM_TEMPLATE.format(
-        max_rows=max_rows, min_conf=MIN_CONFIDENCE, schema=schema, extras=extras
+        max_rows=max_rows,
+        min_conf=MIN_CONFIDENCE,
+        schema=schema,
+        extras=extras,
+        dialect=dialect.display_name,
+        ties=dialect.ties_syntax,
+        syntax_rule=dialect.syntax_rule,
     )
     return [
         {"role": "system", "content": system},
@@ -206,6 +212,7 @@ class SqlGenerator:
         max_tokens: int,
         max_attempts: int,
         max_rows: int,
+        dialect: Dialect,
         reasoning_effort: str | None = None,
         default_top_k: int,
         fallback_llm: AsyncOpenAI | None = None,
@@ -217,6 +224,7 @@ class SqlGenerator:
         examples_min_score: float = 0.75,
     ) -> None:
         self._retriever = retriever
+        self._dialect = dialect
         self._knowledge = knowledge
         self._examples_per_question = examples_per_question
         self._examples_min_score = examples_min_score
@@ -306,10 +314,8 @@ class SqlGenerator:
     ) -> GuardResult:
         """Run SQL that did not come from the model (a saved question) through the same guard."""
         if self._catalog is None:
-            from opspilot_ai_engine.sql_safety import assert_read_only
-
             try:
-                assert_read_only(sql)
+                self._dialect.assert_read_only(sql)
             except UnsafeSqlError as exc:
                 raise EngineError(Stage.SQL_VALIDATION, str(exc)) from exc
             return GuardResult(sql=sql.strip().rstrip(";"), relations=(), masked_columns=())
@@ -320,7 +326,7 @@ class SqlGenerator:
             )
         policy, _ = await self._policy_for(sorted(visible), mask_pii)
         try:
-            return enforce(sql, policy)
+            return self._dialect.enforce(sql, policy)
         except UnsafeSqlError as exc:
             raise EngineError(Stage.SQL_VALIDATION, str(exc)) from exc
 
@@ -344,7 +350,7 @@ class SqlGenerator:
                 policy, _ = await self._policy_for(sorted(visible), mask_pii)
                 for candidate in candidates:
                     try:
-                        enforce(candidate.sql, policy)  # only what this caller may query
+                        self._dialect.enforce(candidate.sql, policy)  # only what this caller may query
                     except UnsafeSqlError:
                         continue
                     examples.append(candidate)
@@ -375,6 +381,7 @@ class SqlGenerator:
             question,
             matches,
             self._max_rows,
+            self._dialect,
             glossary="\n".join(part for part in (glossary, learned) if part),
             protected=protected,
             history=history,
@@ -515,6 +522,7 @@ class SqlGenerator:
             question,
             matches,
             self._max_rows,
+            self._dialect,
             glossary="\n".join(part for part in (glossary, learned) if part),
             protected=protected,
             history=history,
@@ -547,13 +555,15 @@ class SqlGenerator:
                         f"tables_used references tables not in the schema: {', '.join(unknown)}."
                     )
                 guarded = None
+                if policy is None and draft.sql_query and not draft.clarification_needed and not refused:
+                    self._dialect.assert_read_only(draft.sql_query)  # no catalog: the structural check only
                 if (
                     policy is not None
                     and not draft.clarification_needed
                     and not refused
                     and (draft.intent == "data" or (draft.intent == "performance" and draft.sql_query))
                 ):
-                    guarded = enforce(draft.sql_query, policy)  # UnsafeSqlError -> retry feedback
+                    guarded = self._dialect.enforce(draft.sql_query, policy)  # UnsafeSqlError -> retry feedback
             except (ValidationError, ValueError) as err:
                 last_error = (
                     _validation_message(err) if isinstance(err, ValidationError) else str(err)
@@ -598,7 +608,7 @@ class SqlGenerator:
                 intent=draft.intent,
                 assumptions=draft.assumptions,
                 refusal_reason=draft.refusal_reason,
-                ordered=is_ordered(guarded.sql if guarded else draft.sql_query) if draft.sql_query else False,
+                ordered=self._dialect.is_ordered(guarded.sql if guarded else draft.sql_query) if draft.sql_query else False,
                 growth_factor=draft.growth_factor,
                 columns=draft.columns if draft.sql_query and draft.intent == "data" else [],
             )

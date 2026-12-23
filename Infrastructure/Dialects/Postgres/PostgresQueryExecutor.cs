@@ -4,9 +4,10 @@ using Dapper;
 using Npgsql;
 using OpsPilotAI.Common.Exceptions;
 using OpsPilotAI.Features.Query.Models;
+using OpsPilotAI.Features.Query.Services;
 using OpsPilotAI.Infrastructure.Security;
 
-namespace OpsPilotAI.Features.Query.Services;
+namespace OpsPilotAI.Infrastructure.Dialects.Postgres;
 
 /// <summary>
 /// Executes validated SQL against PostgreSQL via Dapper.
@@ -19,10 +20,10 @@ namespace OpsPilotAI.Features.Query.Services;
 /// For full isolation, connect as a role that only has SELECT grants (checked at startup, see
 /// DbPrivilegeCheck) and/or give each client a DbRole whose grants match what it may see.
 /// </summary>
-public sealed class QueryExecutionService(
+public sealed class PostgresQueryExecutor(
     NpgsqlDataSource dataSource,
     IOptions<QueryExecutionOptions> options,
-    ILogger<QueryExecutionService> logger) : IQueryExecutionService
+    ILogger<PostgresQueryExecutor> logger) : IQueryExecutionService
 {
     private readonly QueryExecutionOptions _options = options.Value;
 
@@ -39,7 +40,13 @@ public sealed class QueryExecutionService(
             // a semantic failure for the caller, not a server error.
             logger.LogWarning("Query rejected by PostgreSQL — {SqlState}: {Message}", ex.SqlState, ex.MessageText);
             throw new PipelineException(PipelineStage.SqlExecution,
-                $"The query could not be executed: {ex.MessageText}", ex);
+                $"The query could not be executed: {ex.MessageText}", ex)
+            {
+                DatabaseMessage = ex.MessageText,
+                // 42xxx: a misspelt column, a wrong type, an unknown table. The model can write it again; a timeout or a
+                // write attempt it cannot.
+                CorrectableByModel = ex.SqlState.StartsWith("42", StringComparison.Ordinal),
+            };
         }
     }
 

@@ -37,5 +37,5 @@ public sealed class SessionController(IClientProfileProvider profiles, IAiEngine
     [ProducesResponseType(StatusCodes.Status200OK)]
     [ProducesResponseType(StatusCodes.Status401Unauthorized)]
     public IActionResult Get() =>
-        Ok(new { clientId = User.Identity?.Name, canCurate = profiles.For(User).CanCurate });
+        Ok(new { clientId = User.Identity?.Name, canCurate = profiles.For(User).CanCurate, isOperator = profiles.For(User).IsUnrestricted });
 }

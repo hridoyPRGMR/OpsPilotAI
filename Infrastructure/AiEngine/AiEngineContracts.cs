@@ -37,6 +37,26 @@ public sealed record EngineGenerateSqlResponse(
 
 public sealed record EngineHealthRequest(IReadOnlyList<string>? AllowedTables, double GrowthFactor = 1);
 
+public sealed record EngineSetupStatus(
+    bool DatabaseOk,
+    string? DatabaseError,
+    string SchemaName,
+    int TablesVisible,
+    int TablesIndexed,
+    string LlmModel,
+    string? FallbackModel,
+    string EmbeddingModel,
+    int EmbeddingDimensions,
+    int LearnedExamples = 0,
+    int LearnedTerms = 0,
+    string Dialect = "postgresql",
+    bool AcceptsFiles = false);
+
+public sealed record EngineImportedTable(string Name, int Rows, IReadOnlyList<string> Columns, string Source, string? Note);
+
+/// <summary>What the engine made of an uploaded file. "Indexed" is false when only the search index could not be rebuilt.</summary>
+public sealed record EngineImportResult(IReadOnlyList<EngineImportedTable> Tables, bool Indexed, string? IndexNote);
+
 public sealed record EngineSuggestRequest(IReadOnlyList<string>? AllowedTables);
 
 public sealed record EngineSuggestResponse(IReadOnlyList<string> Questions);

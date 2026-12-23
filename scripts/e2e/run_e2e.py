@@ -363,6 +363,26 @@ def main() -> int:
     check("and needed no extension (no pgvector)", objects.get("extensions") == ["plpgsql"], objects)
     check("its own memory is a local file", (tmp / "engine-state.sqlite").stat().st_size > 0 if (tmp / "engine-state.sqlite").exists() else False)
 
+    print("\nsetup assistant")
+    s, rep = call("GET", f"http://127.0.0.1:{GATEWAY}/api/setup", "admin")
+    states = {c["id"]: c["state"] for c in rep.get("checks", [])} if s == 200 else {}
+    check("an operator gets the checklist and it is ready", s == 200 and rep.get("ready") is True, (s, rep))
+    check("the database, the engine and the tables all check out", all(states.get(k) == "ok" for k in ("database", "privileges", "engine", "engine-database", "tables")), states)
+    check("the schema index is built", states.get("index") == "ok", states)
+    s, _ = call("GET", f"http://127.0.0.1:{GATEWAY}/api/setup", "analyst")
+    check("a restricted client cannot open setup", s == 403, s)
+    pg = f"postgresql://postgres:testpw@{host}:{port}/hotel"
+    s, t = call("POST", f"http://127.0.0.1:{GATEWAY}/api/setup/test-connection", "admin", {"connection": pg})
+    check("a pasted connection is tested for real", s == 200 and t.get("reachable") is True and t.get("tables") == 3 and t.get("user") == "postgres", (s, t))
+    check("a superuser is told to use a read-only login, with ready-made SQL", any("SUPERUSER" in f for f in t.get("privilegeFindings", [])) and "CREATE ROLE opspilot_reader" in str(t.get("roleSql")) and "TARGET_DB_USER=opspilot_reader" in str(t.get("envBlock")), t)
+    check("the password is never echoed back", "testpw" not in json.dumps(t), "")
+    s, bad = call("POST", f"http://127.0.0.1:{GATEWAY}/api/setup/test-connection", "admin", {"connection": f"Host={host};Port={port};Database=hotel;Username=postgres;Password=wrong-password"})
+    check("a wrong password is explained in words", s == 200 and bad.get("reachable") is False and "user name or password" in str(bad.get("error")) and "wrong-password" not in json.dumps(bad), (s, bad))
+    s, bad = call("POST", f"http://127.0.0.1:{GATEWAY}/api/setup/test-connection", "admin", {"connection": f"Host={host};Port=1;Database=hotel;Username=u;Password=p"})
+    check("a closed port is explained in words", s == 200 and bad.get("reachable") is False and "Nothing is listening" in str(bad.get("error")), (s, bad))
+    s, bad = call("POST", f"http://127.0.0.1:{GATEWAY}/api/setup/test-connection", "admin", {"connection": "not a connection"})
+    check("something that is not a connection string is refused", s == 400, (s, bad))
+
     print("\naudit trail")
     time.sleep(1)
     entries = []

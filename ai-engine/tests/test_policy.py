@@ -7,6 +7,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from opspilot_ai_engine.contracts import ColumnInfo, Relationship, SchemaMatch, TableInfo
+from opspilot_ai_engine.dialects.postgres import PostgresDialect
 from opspilot_ai_engine.generation import SqlGenerator
 from opspilot_ai_engine.main import Engine, app, get_engine
 from opspilot_ai_engine.schema_catalog import SchemaSnapshot, build_graph
@@ -17,6 +18,8 @@ from opspilot_ai_engine.schema_policy import (
     split_csv,
 )
 from tests.test_generation_api import KEY, FakeLlm, FakeRetriever, answer
+
+DIALECT = PostgresDialect("postgresql://never-used/none")  # never connects; gives the guard and the prompt wording
 
 
 def table(name: str, *columns: str) -> TableInfo:
@@ -60,11 +63,12 @@ def client(
         max_tokens=256,
         max_attempts=2,
         max_rows=100,
+        dialect=DIALECT,
         default_top_k=5,
         catalog=catalog,  # type: ignore[arg-type]
         pii_patterns=split_csv(DEFAULT_PII_COLUMNS),
     )
-    engine = Engine(pool=None, catalog=None, retriever=None, generator=generator)  # type: ignore[arg-type]
+    engine = Engine(dialect=None, catalog=None, retriever=None, generator=generator)  # type: ignore[arg-type]
     app.dependency_overrides[get_engine] = lambda: engine
     return TestClient(app), retriever
 

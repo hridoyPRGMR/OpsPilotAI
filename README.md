@@ -92,8 +92,8 @@ OpsPilotAI/
 │       ├── Models/                     # TextToSqlResult, ExecutionResult, QueryExecutionOptions
 │       └── Services/
 │           ├── IQueryOrchestrationService / QueryOrchestrationService  # engine → validate → execute
-│           ├── ISqlValidatorService    / SqlValidatorService           # read-only SQL guard
-│           └── IQueryExecutionService  / QueryExecutionService         # READ ONLY transaction
+│           ├── ISqlValidatorService                                    # read-only SQL guard (a dialect implements it)
+│           └── IQueryExecutionService                                  # READ ONLY transaction (a dialect implements it)
 │
 ├── Infrastructure/
 │   ├── AiEngine/                       # Typed client for opspilot-ai-engine
@@ -102,6 +102,9 @@ OpsPilotAI/
 │   │   ├── AiEngineOptions.cs          # BaseUrl, ApiKey, timeouts (validated on start)
 │   │   ├── AiEngineException.cs        # Upstream failure → 502/504
 │   │   └── AiEngineHealthCheck.cs
+│   ├── Dialects/                       # Everything that depends on WHICH database you have
+│   │   ├── IDatabaseDialect.cs         # the contract + DatabaseDialects.Create (Database:Dialect)
+│   │   └── Postgres/                   # driver, SQL validator and lexer, executor, privilege probe, setup words
 │   ├── Security/
 │   │   ├── ApiKeyAuthenticationHandler.cs
 │   │   ├── ApiKeyAuthOptions.cs
@@ -257,6 +260,27 @@ Open **http://localhost:5010/chat** (after `docker compose up -d --build`, or th
 
 Current limits: each question is independent (no follow-ups like "and for Canada?" yet), and the API key is typed into the page and kept in session storage for that tab. That is fine for a demo or a trusted internal tool, but not for end users. Give each person their own client in `Authentication:ApiKeys` with its own table list and PII setting (see [Security](#security-and-access-control)); real login (SSO) is still future work.
 
+### Database dialect
+
+`DB_DIALECT` (`postgresql`, the default, or `sqlite`) says which database engine you have. It is read by both services (`Database:Dialect` in the gateway, `DB_DIALECT` in the engine; Docker Compose sets both from the one value). Everything that depends on the engine (the driver, the SQL guard, read-only execution, privilege checks, schema introspection, `EXPLAIN`, the setup assistant's wording) sits behind one interface in each service, and tests fail if a driver or a catalog query appears anywhere else. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#dialects) for how a new database is added.
+
+### No database? Use a file
+
+You do not need a database server. Put your data in a CSV or Excel file, add these lines to `.env` (they replace the `TARGET_DB_*` ones, which are then not read) and start the stack:
+
+```
+DB_DIALECT=sqlite
+DATABASE_URL=sqlite:////files/data.sqlite
+GATEWAY_DB_CONNECTION=Data Source=/files/data.sqlite
+FILE_IMPORT=true
+```
+
+Open **/setup/**, drop the file in the **Add your data** box and ask questions straight away. Each file becomes a table (each sheet of an Excel file becomes one, named after the file); integers, decimals, dates and text are recognised, so sums, averages and months work. Up to 50 MB (`FILE_IMPORT_MAX_MB`), 1 000 000 rows and 200 columns per file; old `.xls` files must be saved as `.xlsx` or CSV first. An upload is all-or-nothing, and a table that already exists is replaced only after you confirm. Uploading is for operator keys only, the data stays in a Docker volume on your server, and the language model sees column names, never rows. Personal-data masking, the table list per client and the read-only guards work exactly as with PostgreSQL. To ask about a SQLite file you already own instead, leave `FILE_IMPORT` off and mount the file read-only into both services: it is never written.
+
+### Setup assistant
+
+Open **http://localhost:5010/setup/** with an operator key (a client with no table list and `CanViewPii`; the chat shows a **Setup** link only to such keys, with a dot when something needs attention). It shows a checklist of what works (database, the database login's privileges, AI engine, tables, index, models, learning) and, for each problem, how to fix it. Paste a connection string (`postgresql://...`, `Host=...;Database=...` or `host=... dbname=...`) to test it: you get reachability, table count, server version, a warning if the login can write, ready-made `CREATE ROLE` SQL for a read-only user and the matching `.env` lines. The password is used once for that request and is never stored, logged or echoed; the page does not change any setting, you copy the lines into `.env` yourself. Inside Docker, `localhost` is the container, so a database on your computer is `host.docker.internal`.
+
 ### Configuration
 
 All settings live in `appsettings.json` (defaults) and `appsettings.Development.json` (overrides). Every section is validated at startup (`ValidateOnStart()`), so the app refuses to start on missing or invalid values.
@@ -379,6 +403,7 @@ Missing or invalid key → `401`. Rate limit exceeded → `429` with `Retry-Afte
 
 | Method | Route | Rate limit | Description |
 |--------|-------|------------|-------------|
+| POST | `/api/data/upload?filename=orders.csv&replace=false` | api | File mode only, operator keys only. Raw file body (`.csv`, `.tsv`, `.xlsx`); answers the tables made (`tables[]`: name, rows, columns) and whether the schema index was rebuilt. `409` when a table exists (send `replace=true` to overwrite), `413` too big, `422` not a readable file |
 | `POST` | `/api/query` | `ai` | Run a natural language query end-to-end |
 | `POST` | `/api/query/stream` | `ai` | Same pipeline as server-sent events (`status` ... then one `result` or `error`); used by the chat UI |
 | `GET` / `POST` / `DELETE` | `/api/saved`, `/api/saved/{id}` | `api` | Saved questions (own only). `POST /api/saved/literals` lists the constants of a SQL text; `POST /api/saved/{id}/run` runs one with parameter `values`, no model |
@@ -387,6 +412,9 @@ Missing or invalid key → `401`. Rate limit exceeded → `429` with `Retry-Afte
 | `GET` | `/boards` | none | The library page: saved questions, boards, print to PDF |
 | `POST` | `/api/feedback` | `api` | Rate an answer `correct` / `wrong` (optional `correction`, `schemaVersion`, `model`); appended to `Feedback:Path` (default `logs/feedback.jsonl`) |
 | `GET` | `/api/session` | `api` | Checks the API key only (never touches the AI engine or database); the chat's Connect button uses it |
+| `GET` | `/api/setup` | operator | Setup checklist (gateway and engine checks, each with a fix). Other clients get 403 |
+| `POST` | `/api/setup/test-connection` | operator | Test a pasted connection string once; returns reachability, stats, privilege finding, read-only role SQL and `.env` lines. Nothing is stored |
+| `GET` | `/setup/` | none | The setup page (its API calls need an operator key) |
 | `GET` | `/chat` | none | The chat UI (static page; its API calls still need `X-Api-Key`) |
 | `GET` | `/healthz` | none | Health check (PostgreSQL + AI engine) |
 

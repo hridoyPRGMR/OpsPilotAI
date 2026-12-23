@@ -5,6 +5,7 @@ using Npgsql;
 using OpsPilotAI.Common.Exceptions;
 using OpsPilotAI.Features.Query.Models;
 using OpsPilotAI.Features.Query.Services;
+using OpsPilotAI.Infrastructure.Dialects.Postgres;
 using OpsPilotAI.Infrastructure.Security;
 using Xunit;
 
@@ -30,10 +31,10 @@ public class PostgresIntegrationTests
     private static string Reader => Environment.GetEnvironmentVariable("OPSPILOT_TEST_PG")!;
     private static string Admin => Environment.GetEnvironmentVariable("OPSPILOT_TEST_PG_ADMIN")!;
 
-    private static QueryExecutionService Executor(string connectionString) => new(
+    private static PostgresQueryExecutor Executor(string connectionString) => new(
         NpgsqlDataSource.Create(connectionString),
         Options.Create(new QueryExecutionOptions { StatementTimeoutSeconds = 5, MaxRows = 3 }),
-        NullLogger<QueryExecutionService>.Instance);
+        NullLogger<PostgresQueryExecutor>.Instance);
 
     [PgFact]
     public async Task Writes_fail_even_for_a_superuser_because_the_transaction_is_read_only()
@@ -95,19 +96,19 @@ public class PostgresIntegrationTests
     [PgFact]
     public async Task The_privilege_probe_tells_a_superuser_from_a_reader()
     {
-        var superuser = await new DbPrivilegeProbe(NpgsqlDataSource.Create(Admin)).ReadAsync(default);
+        var superuser = await new PostgresPrivilegeProbe(NpgsqlDataSource.Create(Admin)).ReadFactsAsync(default);
         Assert.True(superuser.IsSuperuser);
         Assert.Contains(DbPrivilegeRules.Findings(superuser), f => f.Contains("SUPERUSER"));
 
-        var reader = await new DbPrivilegeProbe(NpgsqlDataSource.Create(Reader)).ReadAsync(default);
+        var reader = await new PostgresPrivilegeProbe(NpgsqlDataSource.Create(Reader)).ReadAsync(default);
         Assert.Equal("opspilot_reader", reader.UserName);
-        Assert.Empty(DbPrivilegeRules.Findings(reader));
+        Assert.Empty(reader.Findings);
     }
 
     [PgFact]
     public async Task Startup_refuses_a_privileged_user_only_when_asked_to()
     {
-        var probe = new DbPrivilegeProbe(NpgsqlDataSource.Create(Admin));
+        var probe = new PostgresPrivilegeProbe(NpgsqlDataSource.Create(Admin));
 
         await new DbPrivilegeStartupCheck(probe, Options.Create(new SecurityOptions()),
             NullLogger<DbPrivilegeStartupCheck>.Instance).StartAsync(default);   // warns, does not throw
@@ -123,11 +124,11 @@ public class PostgresIntegrationTests
     [PgFact]
     public async Task The_health_check_reports_a_privileged_user_as_degraded()
     {
-        var check = new DbPrivilegeHealthCheck(new DbPrivilegeProbe(NpgsqlDataSource.Create(Admin)));
+        var check = new DbPrivilegeHealthCheck(new PostgresPrivilegeProbe(NpgsqlDataSource.Create(Admin)));
         var result = await check.CheckHealthAsync(new(), default);
         Assert.Equal(Microsoft.Extensions.Diagnostics.HealthChecks.HealthStatus.Degraded, result.Status);
 
-        var healthy = await new DbPrivilegeHealthCheck(new DbPrivilegeProbe(NpgsqlDataSource.Create(Reader)))
+        var healthy = await new DbPrivilegeHealthCheck(new PostgresPrivilegeProbe(NpgsqlDataSource.Create(Reader)))
             .CheckHealthAsync(new(), default);
         Assert.Equal(Microsoft.Extensions.Diagnostics.HealthChecks.HealthStatus.Healthy, healthy.Status);
     }

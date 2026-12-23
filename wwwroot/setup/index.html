@@ -1,0 +1,240 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>OpsPilot AI · Setup</title>
+<link rel="stylesheet" href="../shared/viz.css">
+<style>
+  .page { max-width: 820px; margin: 0 auto; padding: 16px 24px 72px; }
+  header { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 4px 0 8px; }
+  .brand { display: flex; gap: 12px; align-items: center; font-weight: 600; font-size: 15px; }
+  .brand .logo { width: 24px; height: 24px; border-radius: 7px; background: var(--accent); display: grid; place-items: center; }
+  .brand .logo::after { content: ""; width: 9px; height: 9px; border-radius: 50%; background: var(--accent-ink); }
+  .brand .meta { margin: 0; font-weight: 500; }
+  h1 { font: 600 clamp(26px, 4vw, 34px)/1.15 var(--sans); letter-spacing: -.02em; margin: 28px 0 6px; }
+  .lede { color: var(--ink-2); margin: 0 0 22px; max-width: 62ch; }
+  h2 { font: 600 15px/1.3 var(--sans); margin: 34px 0 6px; letter-spacing: -.005em; }
+  .sub { color: var(--ink-2); font-size: 13.5px; margin: 0 0 14px; max-width: 66ch; }
+  .verdict { display: flex; align-items: center; gap: 12px; padding: 14px 16px; border-radius: 12px; border: 1px solid var(--border-subtle); background: var(--bg-surface); margin-bottom: 14px; }
+  .verdict .dot { width: 30px; height: 30px; border-radius: 50%; display: grid; place-items: center; flex: none; }
+  .verdict .dot .ico { width: 16px; height: 16px; }
+  .verdict strong { display: block; font-size: 15px; font-weight: 600; }
+  .verdict span.t { color: var(--ink-2); font-size: 13px; }
+  .verdict .ghost { margin-left: auto; }
+  .ok .dot, .mark.ok { background: rgba(34, 197, 94, .14); color: var(--ok); }
+  .warn .dot, .mark.warn { background: var(--warn-bg); color: var(--warn); }
+  .fail .dot, .mark.fail { background: var(--bad-bg); color: var(--bad); }
+  .checks { display: grid; gap: 8px; }
+  .check { display: grid; grid-template-columns: 26px 1fr; gap: 12px; padding: 13px 15px; background: var(--bg-surface); border: 1px solid var(--border-subtle); border-radius: 12px; }
+  .mark { width: 26px; height: 26px; border-radius: 50%; display: grid; place-items: center; }
+  .mark .ico { width: 14px; height: 14px; }
+  .check h3 { margin: 1px 0 2px; font: 600 14px/1.4 var(--sans); }
+  .check p { margin: 0; color: var(--ink-2); font-size: 13.5px; line-height: 1.55; }
+  details.how { margin-top: 10px; }
+  details.how summary { cursor: pointer; color: var(--link); font-size: 13px; font-weight: 500; list-style: none; }
+  details.how summary::-webkit-details-marker { display: none; }
+  details.how summary::before { content: "How to fix"; }
+  details.how[open] summary::before { content: "Hide"; }
+  .how .fixtext { margin: 10px 0 8px; font-size: 13.5px; color: var(--ink); max-width: 66ch; }
+  .codewrap { position: relative; margin-top: 8px; }
+  .codewrap .ghost { position: absolute; top: 8px; right: 8px; padding: 4px 9px; font-size: 12px; }
+  .codewrap pre { padding-right: 84px; }
+  .form { display: grid; gap: 10px; padding: 16px; background: var(--bg-surface); border: 1px solid var(--border-subtle); border-radius: 12px; }
+  .form label { display: grid; gap: 5px; font-size: 13px; font-weight: 500; color: var(--ink-2); }
+  .form input { border: 1px solid var(--border-default); background: var(--bg-canvas); color: var(--ink); border-radius: 9px; padding: 10px 12px; font: 13.5px var(--mono); }
+  .form input:focus { outline: 2px solid var(--accent); outline-offset: -1px; }
+  .form .row2 { display: grid; grid-template-columns: 1fr auto; gap: 10px; align-items: end; }
+  .form .row2 input.schema { width: 150px; }
+  .form .hint { color: var(--faint); font-size: 12.5px; line-height: 1.5; margin: 0; }
+  .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 8px; margin: 14px 0 6px; }
+  .stat { padding: 11px 14px; border: 1px solid var(--border-subtle); border-radius: 10px; background: var(--bg-surface); }
+  .stat b { display: block; font: 600 17px/1.3 var(--sans); }
+  .stat small { color: var(--faint); font-size: 12px; }
+  .note { display: flex; gap: 8px; align-items: flex-start; margin: 10px 0 0; padding: 10px 12px; border-radius: 10px; background: var(--warn-bg); color: var(--ink); font-size: 13px; line-height: 1.5; }
+  .note .ico { color: var(--warn); margin-top: 2px; flex: none; }
+  .err { color: var(--bad); background: var(--bad-bg); border-radius: 10px; padding: 10px 13px; font-size: 13.5px; margin-top: 12px; }
+  .step { font-size: 13px; color: var(--ink-2); margin: 16px 0 2px; font-weight: 500; }
+  .gate { padding: 22px; text-align: center; color: var(--ink-2); }
+  .drop { display: grid; justify-items: center; gap: 6px; padding: 30px 20px; text-align: center; cursor: pointer; border: 1.5px dashed var(--border-default); border-radius: 14px; background: var(--bg-surface); transition: border-color .15s, background .15s; }
+  .drop:hover, .drop.over, .drop:focus-within { border-color: var(--accent); background: var(--bg-canvas); }
+  .drop .ico { width: 26px; height: 26px; color: var(--ink-2); }
+  .drop strong { font-size: 15px; font-weight: 600; }
+  .drop span { color: var(--ink-2); font-size: 13px; }
+  .drop input { position: absolute; width: 1px; height: 1px; opacity: 0; pointer-events: none; }
+  .drop.busy { opacity: .6; pointer-events: none; }
+  .loaded { display: grid; gap: 8px; margin-top: 14px; }
+  .loaded .t { display: grid; grid-template-columns: 22px 1fr auto; gap: 10px; align-items: start; padding: 11px 14px; border: 1px solid var(--border-subtle); border-radius: 10px; background: var(--bg-surface); }
+  .loaded .t .ico { width: 18px; height: 18px; color: var(--ok); margin-top: 2px; }
+  .loaded .t b { font-size: 14px; }
+  .loaded .t small { display: block; color: var(--ink-2); font-size: 12.5px; line-height: 1.5; margin-top: 2px; overflow-wrap: anywhere; }
+  .loaded .t .n { color: var(--ink-2); font-size: 13px; white-space: nowrap; }
+  .askrow { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin-top: 12px; }
+  @media (prefers-reduced-motion: reduce) { * { animation: none !important; transition: none !important; } }
+</style>
+</head>
+<body>
+<div class="page">
+  <header>
+    <div class="brand"><span class="logo"></span><span>OpsPilot AI</span> <span class="meta">Setup</span></div>
+    <a class="ghost" href="../chat/">Back to chat</a>
+  </header>
+
+  <h1>Is everything set up?</h1>
+  <p class="lede">A checklist of what works and what needs attention. It only looks: it changes no configuration and stores no password.</p>
+
+  <div id="gate" class="card gate" hidden></div>
+  <div id="main" hidden>
+    <div id="verdict"></div>
+    <section id="files" hidden>
+      <h2>Add your data</h2>
+      <p class="sub">Drop a spreadsheet or a CSV file here and ask questions about it straight away. Each file becomes a table (each sheet of an Excel file becomes one). Numbers, dates and text are recognised for you. Your file stays on your own server, and the assistant only ever sees the column names, never the rows.</p>
+      <label class="drop" id="drop" tabindex="-1">
+        <input id="pick" type="file" accept=".csv,.tsv,.txt,.xlsx,.xlsm">
+        <span class="ico-slot"></span>
+        <strong>Choose a file, or drop it here</strong>
+        <span>.csv or .xlsx, up to <span id="maxmb">50</span> MB</span>
+      </label>
+      <div id="up-out" aria-live="polite"></div>
+    </section>
+
+    <h2 id="checks-title" hidden>What was checked</h2>
+    <div id="checks" class="checks" aria-live="polite"></div>
+
+    <section id="conn-section">
+    <h2>Test a database connection</h2>
+    <p class="sub">Not sure what to put in <code>.env</code>? Paste a connection string in any usual form (a URL, <code>Host=…;Database=…</code>, or <code>host=… dbname=…</code>). It is used once for this test and never stored, and the lines it gives you never contain your password.</p>
+    <form id="test-form" class="form" autocomplete="off">
+      <label>Connection string
+        <input id="conn" type="password" spellcheck="false" autocomplete="off" placeholder="postgresql://user:password@host:5432/database" required>
+      </label>
+      <div class="row2">
+        <label>Schema <input id="schema" class="schema" value="public" spellcheck="false" autocomplete="off"></label>
+        <button class="ghost primary" id="test-btn" type="submit">Test connection</button>
+      </div>
+    </form>
+    <div id="test-out"></div>
+    </section>
+  </div>
+</div>
+
+<script src="../shared/viz.js"></script>
+<script>
+"use strict";
+const KEY = sessionStorage.getItem("opspilot.apiKey") || "";
+const $ = id => document.getElementById(id);
+const MARK = { ok: ["check", "ok"], warn: ["triangle-alert", "warn"], fail: ["circle-x", "fail"] };
+
+async function api(path, opts = {}) {
+  const res = await fetch(path, { ...opts, headers: { "X-Api-Key": KEY, ...(opts.body ? { "Content-Type": "application/json" } : {}) } });
+  let body = null; try { body = await res.json(); } catch { /* no body */ }
+  return { status: res.status, body };
+}
+function gate(message, linkText) {
+  $("main").hidden = true; const g = $("gate"); g.hidden = false;
+  g.replaceChildren(h("p", null, message), linkText ? h("a", { class: "ghost", href: "../chat/" }, linkText) : null);
+}
+function codeBlock(text) {
+  const btn = h("button", { class: "ghost", type: "button" }, icon("copy"), "Copy");
+  btn.addEventListener("click", async () => { await navigator.clipboard?.writeText(text); btn.lastChild.textContent = "Copied"; setTimeout(() => btn.lastChild.textContent = "Copy", 1400); });
+  return h("div", { class: "codewrap" }, h("pre", null, text), btn);
+}
+function checkRow(c) {
+  const [ic, cls] = MARK[c.state] || MARK.warn;
+  const how = (c.fix || c.sql) && h("details", { class: "how", open: c.state === "fail" ? "" : null }, h("summary"),
+    c.fix && h("p", { class: "fixtext" }, c.fix), c.sql && codeBlock(c.sql));
+  return h("div", { class: "check" }, h("span", { class: "mark " + cls }, icon(ic)),
+    h("div", null, h("h3", null, c.title), h("p", null, c.detail), how));
+}
+async function load() {
+  if (!KEY) return gate("Connect first: open the chat and enter your API key, then come back here.", "Open the chat");
+  const { status, body } = await api("/api/setup");
+  if (status === 401) return gate("That API key was not accepted. Open the chat and connect again.", "Open the chat");
+  if (status === 403) return gate("Setup is only for operator keys (no table list, personal data allowed). This key is a restricted one.", "Back to chat");
+  if (status !== 200 || !body) return gate("The server could not produce the checklist (" + status + "). Is the gateway healthy?", "Back to chat");
+  $("gate").hidden = true; $("main").hidden = false;
+
+  const warnings = body.checks.filter(c => c.state === "warn").length, fails = body.checks.filter(c => c.state === "fail").length;
+  const [state, title, text] = fails ? ["fail", `${fails} thing${fails > 1 ? "s" : ""} to fix before it can answer`, "Each item below says what is wrong and what to do."]
+    : warnings ? ["warn", "Ready, with " + warnings + " suggestion" + (warnings > 1 ? "s" : ""), "Questions work. The suggestions below make it safer or faster."]
+    : ["ok", "Everything is set up", "Ask your first question."];
+  const [ic] = MARK[state];
+  $("verdict").replaceChildren(h("div", { class: "verdict " + state }, h("span", { class: "dot" }, icon(ic)),
+    h("div", null, h("strong", null, title), h("span", { class: "t" }, text)),
+    body.ready ? h("a", { class: "ghost primary", href: "../chat/" }, "Ask a question") : null));
+  $("checks").replaceChildren(...body.checks.map(checkRow));
+  // A data file takes uploads and has no connection to test; a database server is the other way round.
+  $("files").hidden = !body.acceptsFiles; $("checks-title").hidden = !body.acceptsFiles; $("conn-section").hidden = !!body.acceptsFiles;
+}
+
+function stat(value, label) { return h("div", { class: "stat" }, h("b", null, value), h("small", null, label)); }
+$("test-form").addEventListener("submit", async e => {
+  e.preventDefault();
+  const btn = $("test-btn"), out = $("test-out");
+  btn.disabled = true; btn.textContent = "Testing…"; out.replaceChildren();
+  try {
+    const { status, body } = await api("/api/setup/test-connection", { method: "POST", body: JSON.stringify({ connection: $("conn").value, schema: $("schema").value }) });
+    if (status === 400) { out.replaceChildren(h("div", { class: "err" }, body?.error || "That could not be read.")); return; }
+    if (status !== 200) { out.replaceChildren(h("div", { class: "err" }, "The server answered " + status + ".")); return; }
+    const parts = [];
+    if (!body.reachable) {
+      parts.push(h("div", { class: "err" }, body.error || "It could not connect."));
+    } else {
+      parts.push(h("div", { class: "stats" }, stat("Connected", "as " + body.user), stat(body.tables + " table" + (body.tables === 1 ? "" : "s"), "in this schema"),
+        stat("PostgreSQL " + (body.serverVersion || "").split(" ")[0], "server")));
+      if (body.privilegeFindings.length)
+        parts.push(h("div", { class: "note" }, icon("triangle-alert"), h("span", null, `This user ${body.privilegeFindings.join("; ")}. It would work, but a login that can only read is the strongest safeguard: create one with the SQL below.`)));
+    }
+    for (const n of body.notes || []) parts.push(h("div", { class: "note" }, icon("info"), h("span", null, n)));
+    if (body.roleSql) parts.push(h("p", { class: "step" }, "1. Run once as an administrator, in your database tool"), codeBlock(body.roleSql));
+    parts.push(h("p", { class: "step" }, body.roleSql ? "2. Put this in .env, then run docker compose up -d" : "Put this in .env, then run docker compose up -d"), codeBlock(body.envBlock));
+    out.replaceChildren(...parts);
+  } catch { out.replaceChildren(h("div", { class: "err" }, "Could not reach the server.")); }
+  finally { btn.disabled = false; btn.textContent = "Test connection"; $("conn").value = ""; }
+});
+
+// ── Adding data ───────────────────────────────────────────────────────────────
+const drop = $("drop"), pick = $("pick");
+drop.querySelector(".ico-slot").replaceWith(icon("upload"));
+async function send(file, replace) {
+  const res = await fetch("/api/data/upload?filename=" + encodeURIComponent(file.name) + (replace ? "&replace=true" : ""),
+    { method: "POST", headers: { "X-Api-Key": KEY, "Content-Type": "application/octet-stream" }, body: file });
+  let body = null; try { body = await res.json(); } catch { /* no body */ }
+  return { status: res.status, body };
+}
+function loadedList(result) {
+  const rows = result.tables.map(t => h("div", { class: "t" }, icon("file-spreadsheet"),
+    h("div", null, h("b", null, t.name), h("small", null, t.columns.join(", ")), t.note ? h("small", null, t.note) : null),
+    h("span", { class: "n" }, t.rows.toLocaleString() + " row" + (t.rows === 1 ? "" : "s"))));
+  const out = [h("div", { class: "loaded" }, ...rows)];
+  if (!result.indexed) out.push(h("div", { class: "note" }, icon("info"), h("span", null, result.indexNote || "The data is loaded. The assistant finishes reading it when you ask your first question.")));
+  out.push(h("div", { class: "askrow" }, h("a", { class: "ghost primary", href: "../chat/" }, "Ask a question about it"),
+    h("span", { class: "sub", style: "margin:0" }, "Or add another file.")));
+  return out;
+}
+async function upload(file, replace = false) {
+  const out = $("up-out");
+  if (!file) return;
+  drop.classList.add("busy"); out.replaceChildren(h("p", { class: "sub" }, "Reading " + file.name + "…"));
+  try {
+    const { status, body } = await send(file, replace);
+    if (status === 200) { out.replaceChildren(...loadedList(body)); load(); return; }
+    const message = body?.error || (status === 401 ? "That API key was not accepted." : status === 403 ? "Only operator keys can add data." : "The server answered " + status + ".");
+    const parts = [h("div", { class: "err" }, message)];
+    if (status === 409 && /already exist/.test(message)) {
+      const again = h("button", { class: "ghost", type: "button" }, "Replace the existing data");
+      again.addEventListener("click", () => upload(file, true));
+      parts.push(h("div", { class: "askrow" }, again, h("span", { class: "sub", style: "margin:0" }, "Replacing deletes what is in that table now.")));
+    }
+    out.replaceChildren(...parts);
+  } catch { out.replaceChildren(h("div", { class: "err" }, "Could not reach the server.")); }
+  finally { drop.classList.remove("busy"); pick.value = ""; }
+}
+pick.addEventListener("change", () => upload(pick.files[0]));
+for (const ev of ["dragenter", "dragover"]) drop.addEventListener(ev, e => { e.preventDefault(); drop.classList.add("over"); });
+for (const ev of ["dragleave", "drop"]) drop.addEventListener(ev, e => { e.preventDefault(); drop.classList.remove("over"); });
+drop.addEventListener("drop", e => upload(e.dataTransfer.files[0]));
+load();
+</script>
+</body>
+</html>

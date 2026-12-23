@@ -11,7 +11,7 @@ COPY src ./src
 RUN uv sync --locked --no-dev
 
 FROM python:3.12-slim AS runtime
-RUN useradd --system --uid 10001 engine && mkdir /data && chown engine /data
+RUN useradd --system --uid 10001 engine && mkdir /data /files && chown engine /data /files
 WORKDIR /app
 COPY --from=build /app /app
 ENV PATH="/app/.venv/bin:$PATH" PYTHONUNBUFFERED=1

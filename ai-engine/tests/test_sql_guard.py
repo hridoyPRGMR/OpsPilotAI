@@ -2,15 +2,8 @@
 
 import pytest
 
-from opspilot_ai_engine.sql_safety import (
-    MASK,
-    SqlPolicy,
-    UnsafeSqlError,
-    assert_read_only,
-    denied_function,
-    enforce,
-    protected_column_names,
-)
+from opspilot_ai_engine.dialects.postgres.guard import assert_read_only, denied_function, enforce
+from opspilot_ai_engine.sql_safety import MASK, SqlPolicy, UnsafeSqlError, protected_column_names
 
 TABLES = {
     "Users": ("Id", "Name", "Email", "Phone"),
@@ -325,6 +318,21 @@ def test_no_protection_without_protected_columns() -> None:
 
 def test_a_count_with_a_probing_filter_is_masked_not_trusted() -> None:
     sql = """SELECT count(*) FILTER (WHERE "Email" LIKE 'a%') AS n FROM "Users" """
+    result = enforce(sql, PII)
+    assert result.masked_columns == ("n",)
+    assert "Email" not in result.sql
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        """SELECT count(CASE WHEN "Email" LIKE 'a%' THEN 1 END) AS n FROM "Users" """,
+        """SELECT count(lower("Email")) AS n FROM "Users" """,
+        """SELECT count("Email" || 'x') AS n FROM "Users" """,
+    ],
+)
+def test_a_count_over_an_expression_of_a_protected_column_is_masked_not_trusted(sql: str) -> None:
+    """count(col) only says how many; count(CASE WHEN col LIKE 'a%' ...) says which, one letter at a time."""
     result = enforce(sql, PII)
     assert result.masked_columns == ("n",)
     assert "Email" not in result.sql

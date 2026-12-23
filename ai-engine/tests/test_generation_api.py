@@ -11,10 +11,14 @@ from fastapi.testclient import TestClient
 
 from opspilot_ai_engine.config import get_settings
 from opspilot_ai_engine.contracts import SchemaMatch
+from opspilot_ai_engine.dialects.postgres import PostgresDialect
+from opspilot_ai_engine.errors import DatabaseUnavailable
 from opspilot_ai_engine.generation import SqlGenerator
 from opspilot_ai_engine.main import Engine, app, get_engine
 
 KEY = {"X-Engine-Key": get_settings().engine_api_key.get_secret_value()}
+
+DIALECT = PostgresDialect("postgresql://never-used/none")  # never connects; gives the guard and the prompt wording
 
 
 class FakeRetriever:
@@ -71,12 +75,13 @@ def make_client(
         max_tokens=256,
         max_attempts=2,
         max_rows=100,
+        dialect=DIALECT,
         default_top_k=5,
         reasoning_effort=reasoning_effort,
         fallback_llm=fallback,
         fallback_model="fallback-model" if fallback is not None else None,
     )
-    engine = Engine(pool=None, catalog=None, retriever=None, generator=generator)  # type: ignore[arg-type]
+    engine = Engine(dialect=None, catalog=None, retriever=None, generator=generator)  # type: ignore[arg-type]
     app.dependency_overrides[get_engine] = lambda: engine
     return TestClient(app)  # no `with`: lifespan (DB pool) is not started
 
@@ -279,9 +284,10 @@ def test_follow_up_history_reaches_the_prompt_and_the_retrieval_query() -> None:
         max_tokens=256,
         max_attempts=1,
         max_rows=100,
+        dialect=DIALECT,
         default_top_k=5,
     )
-    engine = Engine(pool=None, catalog=None, retriever=None, generator=generator)  # type: ignore[arg-type]
+    engine = Engine(dialect=None, catalog=None, retriever=None, generator=generator)  # type: ignore[arg-type]
     app.dependency_overrides[get_engine] = lambda: engine
     res = TestClient(app).post(
         "/v1/sql/generate",
@@ -316,9 +322,10 @@ def test_a_self_contained_question_ignores_unrelated_history() -> None:
         max_tokens=256,
         max_attempts=1,
         max_rows=100,
+        dialect=DIALECT,
         default_top_k=5,
     )
-    engine = Engine(pool=None, catalog=None, retriever=None, generator=generator)  # type: ignore[arg-type]
+    engine = Engine(dialect=None, catalog=None, retriever=None, generator=generator)  # type: ignore[arg-type]
     app.dependency_overrides[get_engine] = lambda: engine
     res = TestClient(app).post(
         "/v1/sql/generate",
@@ -418,7 +425,7 @@ def test_starter_questions_are_written_from_the_schema_and_cached() -> None:
     llm = FakeLlm([{"questions": ["How many films do we have?", "Which actors appear in the most films?", "x"]}])
     generator = SqlGenerator(
         FakeRetriever([FILM]), llm, model="m", temperature=0.0, max_tokens=256, max_attempts=2,  # type: ignore[arg-type]
-        max_rows=100, default_top_k=5, catalog=Catalog(),  # type: ignore[arg-type]
+        max_rows=100, dialect=DIALECT, default_top_k=5, catalog=Catalog(),  # type: ignore[arg-type]
     )
     first = asyncio.run(generator.suggest_questions(None))
     again = asyncio.run(generator.suggest_questions(None))
@@ -450,3 +457,64 @@ def test_column_descriptions_are_cleaned_and_never_reject_an_answer() -> None:
     assert SqlDraft.model_validate(
         {"sql_query": "SELECT 1", "tables_used": ["t"], "confidence_score": 0.9, "columns": "oops"}
     ).columns == []
+
+
+class _OkDialect:
+    name = "postgresql"
+    default_schema = "public"
+    accepts_files = False
+
+    async def ping(self, timeout: float = 0) -> None:
+        return None
+
+
+class _DownDialect:
+    name = "postgresql"
+    default_schema = "public"
+    accepts_files = False
+
+    """What a dialect does when the server refuses: it says the kind of failure, in words."""
+
+    async def ping(self, timeout: float = 0) -> None:
+        raise DatabaseUnavailable(DIALECT.describe_failure(OSError("connection refused: host=10.1.2.3 user=secretuser")))
+
+    def describe_failure(self, exc: BaseException) -> str:
+        return DIALECT.describe_failure(exc)
+
+
+def _setup_client(dialect: Any) -> TestClient:
+    catalog = SimpleNamespace(snapshot=lambda: _snapshot())
+    retriever = SimpleNamespace(indexed_tables=lambda: _count(3))
+    knowledge = SimpleNamespace(list_examples=lambda n: _empty([1, 2]), list_terms=lambda: _empty({"a": "b"}))
+    engine = Engine(dialect=dialect, catalog=catalog, retriever=retriever, generator=None, knowledge=knowledge)  # type: ignore[arg-type]
+    app.dependency_overrides[get_engine] = lambda: engine
+    return TestClient(app)
+
+
+async def _snapshot():
+    return SimpleNamespace(tables=[1, 2, 3, 4])
+
+
+async def _count(n: int) -> int:
+    return n
+
+
+async def _empty(value: Any) -> Any:
+    return value
+
+
+def test_setup_status_reports_what_is_true_without_secrets() -> None:
+    res = _setup_client(_OkDialect()).get("/v1/setup/status", headers=KEY)
+    body = res.json()
+    assert res.status_code == 200, body
+    assert body["databaseOk"] is True and body["databaseError"] is None
+    assert (body["tablesVisible"], body["tablesIndexed"], body["learnedExamples"], body["learnedTerms"]) == (4, 3, 2, 1)
+    assert {"llmModel", "embeddingModel", "embeddingDimensions", "schemaName"} <= set(body)
+
+
+def test_setup_status_names_the_kind_of_failure_but_never_the_host_or_user() -> None:
+    res = _setup_client(_DownDialect()).get("/v1/setup/status", headers=KEY)
+    body = res.json()
+    assert res.status_code == 200 and body["databaseOk"] is False
+    assert body["databaseError"] == "Nothing is listening on that host and port."
+    assert "10.1.2.3" not in res.text and "secretuser" not in res.text

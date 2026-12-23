@@ -13,16 +13,6 @@ def test_strips_markdown_fences_and_newlines() -> None:
     assert draft.sql_query == "SELECT id, total FROM invoices LIMIT 10"
 
 
-def test_blocks_destructive_sql() -> None:
-    with pytest.raises(ValidationError, match="Unsafe SQL blocked"):
-        SqlDraft(sql_query="DROP TABLE invoices;", tables_used=["invoices"], confidence_score=0.9)
-
-
-def test_blocks_non_select() -> None:
-    with pytest.raises(ValidationError, match="must start with SELECT or WITH"):
-        SqlDraft(sql_query="EXPLAIN SELECT 1", tables_used=["invoices"], confidence_score=0.9)
-
-
 def test_requires_clarification_on_low_confidence() -> None:
     with pytest.raises(ValidationError, match="clarification_needed=True"):
         SqlDraft(

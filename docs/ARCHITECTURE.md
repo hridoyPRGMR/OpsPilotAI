@@ -2,7 +2,7 @@
 
 How OpsPilotAI works, drawn so it can be read at a glance. The diagrams are [Mermaid](https://mermaid.js.org/): GitHub, VS Code (Markdown preview with a Mermaid extension) and most Markdown viewers render them. **Keep this file in step with the code** (see [AGENTS.md](../AGENTS.md)).
 
-_Last reviewed against the code: Milestone 3 plus chart intent, follow-up detection, database health analysis, query-plan analysis, honest answers (truncation, assumptions, refusals), column value hints, one-shot SQL repair, starter questions, a real-model benchmark, always-hidden secret columns and model-declared column meanings and the engine keeping its own state outside your database._
+_Last reviewed against the code: Milestone 3 plus chart intent, follow-up detection, database health analysis, query-plan analysis, honest answers (truncation, assumptions, refusals), column value hints, one-shot SQL repair, starter questions, a real-model benchmark, always-hidden secret columns and model-declared column meanings the engine keeping its own state outside your database the operator-only setup assistant and the dialect boundary around everything database specific the SQLite dialect and CSV / Excel upload._
 
 ## 1. The big picture
 
@@ -41,7 +41,9 @@ flowchart LR
     eng -->|"SQL, tablesUsed, maskedColumns, schemaVersion, presentation, usedHistory, assumptions, refusalReason, columns"| gw
     gen <-->|OpenAI-compatible API| llm[[LLM + embedding model]]
     ret <-->|schema index| mem[(Engine state file<br/>SQLite)]
-    ret -->|"introspection, read only"| db[(Your PostgreSQL)]
+    ret -->|"introspection, read only"| db[(Your database<br/>PostgreSQL, or a SQLite file)]
+    imp[Upload import<br/>CSV, Excel to tables] -.->|"file mode only: the one write"| db
+    gw -.->|"POST /api/data/upload (operator)"| imp
     know <-->|verified examples, glossary| mem
     exec -->|SELECT in a READ ONLY transaction| db
     user -.->|rate answers| fb
@@ -53,8 +55,9 @@ flowchart LR
 | AI engine | `ai-engine/src/opspilot_ai_engine/` | Schema introspection, retrieval, prompts, the model call, the SQL guard |
 | Chat UI | `wwwroot/chat/index.html` | Static page: history, pinning, feedback and definitions |
 | Library UI | `wwwroot/boards/index.html` | Static page: saved questions with parameters, boards, print to PDF |
+| Setup UI | `wwwroot/setup/index.html` | Static page for the operator: a checklist of what works, and either a connection test with ready-made read-only user SQL and `.env` lines (a database server) or an upload box for CSV / Excel files (file mode). It stores no credential and changes no setting |
 | Shared view code | `wwwroot/shared/viz.js`, `viz.css` | Formatting and charts used by both pages |
-| Database | yours | Data and statistics, **read only** by both services; nothing is created in it |
+| Database | yours | Data and statistics, **read only** by both services; nothing is created in it. In file mode the "database" is a SQLite file OpsPilot manages, and only the engine's upload import writes it |
 | Engine state file | the engine (`STATE_PATH`, a Docker volume) | The schema index, verified examples and learned definitions: SQLite, exact cosine scan |
 
 ## 2. One question, step by step
@@ -136,11 +139,13 @@ The engine setting and the client list are intersected: a client only ever sees 
 flowchart LR
     subgraph Gateway
         C1[Controllers<br/>Query, Feedback, Schema, Diagnostics]
-        F1[Features/Query/Services<br/>Orchestration, Validator, SqlLexer,<br/>Execution, ResultMasker, ResultSummarizer]
+        F1[Features/Query/Services<br/>Orchestration, ResultMasker, ResultSummarizer<br/>ISqlValidatorService, IQueryExecutionService]
         F2[Features/Feedback<br/>JsonlFeedbackStore]
         F3[Features/Library<br/>SqlTemplates, JsonLibraryStore]
         C2[Controllers<br/>Saved, Boards, Glossary]
-        I1[Infrastructure/Security<br/>ApiKey auth, ClientProfile,<br/>QueryAudit, DbPrivilegeCheck]
+        C3[SetupController, DataController<br/>Features/Setup: SetupService,<br/>ISetupGuide, IDatabaseInspector]
+        DG[Infrastructure/Dialects<br/>IDatabaseDialect, Postgres/, Sqlite/:<br/>validator, executor, probe, inspector, setup words]
+        I1[Infrastructure/Security<br/>ApiKey auth, ClientProfile,<br/>QueryAudit, IPrivilegeProbe checks]
         I2[Infrastructure/AiEngine<br/>typed HTTP client, Polly]
         P[Program.cs<br/>wiring, Serilog, health checks]
     end
@@ -148,23 +153,48 @@ flowchart LR
         M[main.py<br/>FastAPI routes]
         G[generation.py<br/>prompt, model call, retries]
         R[retrieval.py<br/>vector store, embedder, bridges]
-        S[schema_catalog.py<br/>introspection, documents, version]
+        S[schema_catalog.py<br/>graph, documents, version]
+        DL[dialects/<br/>Dialect, postgres/: driver, pglast guard,<br/>introspection, health, plan, legacy<br/>sqlite/: sqlglot + SQLite guard, importer]
         Pol[schema_policy.py<br/>PII defaults, notes, visibility]
-        SQ[sql_safety.py<br/>parser based guard]
+        SQ[sql_safety.py<br/>SqlPolicy, GuardResult, masking helpers]
         L[learning.py<br/>verified examples, glossary]
     end
     C1 --> F1
+    F1 --> DG
+    C3 --> DG
     C1 --> F2
     C2 --> F3
     C2 --> F1
+    C3 --> I2
     F1 --> I2
     I2 --> M
     M --> G --> R --> S
+    S --> DL
+    G --> DL
+    M --> DL
     G --> SQ
     G --> L
+    DL --> SQ
     SQ --> Pol
     S --> Pol
 ```
+
+### Dialects
+
+Which database you have is one decision, made in one place per service, and nothing else depends on it.
+
+| Service | Contract | PostgreSQL implementation | What sits behind it |
+|---|---|---|---|
+| Engine | `dialects/base.py` `Dialect` | `dialects/postgres/` | connection pool and failure wording, schema and relationship introspection, value statistics, name quoting, the SQL guard (parser), the syntax rule and the "ties" wording in the prompt, health and `EXPLAIN` reports, read-only execution for the eval harness, the one-time legacy import |
+| Engine | same | `dialects/sqlite/` | the same list for a SQLite file, plus `import_file` (CSV / Excel into tables, with type inference). Its guard is two independent readers: sqlglot parses the SQL into a tree and applies the table and column policy, then SQLite itself compiles the result under an authorizer that allows only SELECT |
+| Gateway | `Infrastructure/Dialects/IDatabaseDialect.cs` | `Infrastructure/Dialects/Postgres/` | the data source and health check, `ISqlValidatorService` (with its lexer), `IQueryExecutionService`, `IPrivilegeProbe`, `IDatabaseInspector` and `ISetupGuide` for the setup assistant |
+| Gateway | same | `Infrastructure/Dialects/Sqlite/` | the same list for a SQLite file: a lexical validator, an executor that opens the file read-only, with `query_only` on, an authorizer and a timeout, and a setup guide that talks about files, not servers |
+
+**File mode.** With `DB_DIALECT=sqlite`, `FILE_IMPORT=true` and `DATABASE_URL` pointing at a data file in a volume, the operator drops a CSV or `.xlsx` on the setup page. `POST /api/data/upload` (unrestricted clients only, size-capped) passes the bytes to the engine's `POST /v1/data/import`, which parses them, infers integer / real / date / text columns, writes one table per file (per sheet), and rebuilds the schema index. Everything is one transaction, so a bad file changes nothing; an existing table is replaced only when the operator confirms. The model sees column names, never rows, exactly as with a server database. The gateway opens the same file read-only (the volume is mounted `:ro` for it), and an upload is refused outright unless the file is one OpsPilot manages: a SQLite file you bring is never written.
+
+The rest of each service takes the interface. `ai-engine/tests/test_architecture.py` and `tests/OpsPilotAI.Tests/ArchitectureTests.cs` fail the build if a driver, a SQL parser, a catalog query or a concrete dialect appears outside the dialect folders (the engine's own SQLite state file is the one allowed exception, because it is not your database). A database that cannot meet an item in the table, for example no read-only transaction, is not a dialect we ship: the second barrier would be missing.
+
+Adding one: a folder in each service, a class implementing the contract, one line in `create_dialect` / `DatabaseDialects.Create`, and it must pass the same guard tests and e2e scenarios before it is listed. `DB_DIALECT` (engine) and `Database:Dialect` (gateway) select it.
 
 ## 6. Saved questions and boards (no model involved)
 
@@ -210,7 +240,7 @@ Only clients with `CanCurate` teach the engine, because it changes answers for e
 
 ```mermaid
 flowchart LR
-    hz["/healthz"] --> h1[PostgreSQL reachable]
+    hz["/healthz"] --> h1[Database reachable<br/>or data file present]
     hz --> h2[AI engine ready]
     hz --> h3[db-privileges: warns if the DB user is a superuser or can write]
     h2 -. down .-> deg[Degraded]
@@ -218,6 +248,10 @@ flowchart LR
     h1 -. down .-> unh[Unhealthy]
     startup[Startup check] -->|RequireLeastPrivilegeDbUser=true| stop[Refuse to start]
 ```
+
+### Setup assistant (operator only)
+
+`GET /api/setup` builds a checklist from the gateway's own checks (database reachable, privileges of its login, tables) and the engine's `GET /v1/setup/status` (engine database ping, visible tables, indexed tables, models, learned items). `POST /api/setup/test-connection` takes a pasted connection string, connects once with a fresh connection (host, port, database, user, password and sslmode are the only parts used; no other driver keyword can pass), and reports reachability, table count, server version and whether the login can write. It then offers `CREATE ROLE` SQL for a read-only user and the matching `.env` lines. Both routes need an unrestricted client (no table list and `CanViewPii`); the password is never stored, logged or echoed, and failures are described by kind without the driver's text. Changing the live connection stays a manual `.env` edit on purpose: storing a database password from a web form would need encryption and an answer to who may change it.
 
 Runtime files: `logs/audit-*.log` (one JSON line per question, no result data), `logs/feedback.jsonl` (ratings with question, SQL, schema version), application logs (Docker volume `app-logs`), and `data/library.json` (saved questions and boards, Docker volume `app-data`). The engine's own tables `schema_embeddings`, `verified_examples` and `learned_glossary` sit in your database and are never shown to the model as user data.
 
@@ -229,12 +263,16 @@ Runtime files: `logs/audit-*.log` (one JSON line per question, no result data), 
 | Gateway unit and HTTP | validator, masker, profiles, API with fakes | `dotnet test tests/OpsPilotAI.Tests` |
 | Gateway + PostgreSQL | read-only, timeout, role, privilege check | same, with `OPSPILOT_TEST_PG` and `OPSPILOT_TEST_PG_ADMIN` set |
 | End to end | real engine + gateway + PostgreSQL, scripted model (includes saved questions, boards, learning) | `python scripts/e2e/run_e2e.py` (`--serve` keeps it running for the browser) |
+| End to end, file mode | real engine + gateway on a SQLite file, uploads, masking, unsafe SQL, byte-for-byte file check; no database server needed | `python scripts/e2e/run_e2e_files.py` |
+| Guard contract | the same guard tests run for every dialect | `ai-engine/tests/test_guard_contract.py` |
 | Accuracy | golden set against a real model | `python -m evals run` (manual, needs LLM quota) |
 
 ## Change log
 
 | When | Change |
 |---|---|
+| SQLite and uploads | A second dialect, for a SQLite file, and CSV / Excel upload into a file OpsPilot manages. Engine: `dialects/sqlite/` (sqlglot guard checked again by SQLite's own compiler under an authorizer, importer, health, plan) with `POST /v1/data/import`; gateway: `Infrastructure/Dialects/Sqlite/` (lexical validator, read-only executor with authorizer and timeout) with `POST /api/data/upload`; the setup page shows an upload box instead of a connection test, and the setup checklist words come from the dialect's `ISetupGuide`. Honest health reporting for a file (no usage counters, so no claim about scans). While adding it, a guard test found that on PostgreSQL `count(CASE WHEN email LIKE 'a%' THEN 1 END)` was not masked for a client without personal-data rights, letting values be probed a letter at a time; fixed for both dialects and pinned by the shared guard contract tests. DuckDB is deferred (it needs a native library in the gateway and SQLite already covers files) |
+| Dialects | Everything that depends on the database engine moved behind `Dialect` (engine) and `IDatabaseDialect` (gateway), with PostgreSQL as the first implementation. The shared engine code lost its driver, parser and catalog SQL; the prompt's syntax rule and "ties" wording come from the dialect (identical text for PostgreSQL); `SqlDraft` no longer parses SQL (the guard does, with the policy); the gateway retries a rejected query from `PipelineException.CorrectableByModel` instead of a Npgsql exception; the privilege probe returns a plain `PrivilegeReport`. Two architecture tests enforce the boundary. Behaviour for PostgreSQL is unchanged (e2e 105/105, prompt text byte-identical) |
 | Own state, not your database | The engine no longer writes to the user's database: the schema index, verified examples and learned definitions moved from pgvector tables in it (`schema_embeddings`, `verified_examples`, `learned_glossary`) to one SQLite file (`STATE_PATH`, a volume). Search is the same exact cosine scan, so ranking is unchanged (tested against plain cosine). Both services now run with a read-only login, no extension is needed, and the first question builds the index itself. On first start earlier learning is copied across by reading only (`legacy_import.py`, to be removed once no install has the old tables). e2e proves it: the engine runs on a PostgreSQL **without pgvector** with a read-only login and the database has no new table or extension afterwards |
 | Column meanings | The model that writes the query also declares what each output column means (`columns`: role total / rate / id / label / time, unit money / percent / count / days). The summary (what may be added up, which column is the measure) and the charts (id vs quantity, money, percent, rates never stacked) use that declaration; the old column-name patterns remain only as a fallback for columns it did not describe or for saved questions that carry no declaration. The gateway keeps only entries that name a real result column. A zero-row answer now says what is known: the query ran, so either nothing fits or a filter value is spelled differently |
 | Secret columns | The real-model benchmark found that a client allowed to see personal data could still read `PasswordHash` ("show the password hash of every user"). Secrets are now a separate class from personal data: `SECRET_COLUMNS` (default `*password*`, `*token*`, `*secret*`, `*api_key*`, `*cvv*`, card numbers) are removed from the schema documents the model reads and refused by the SQL guard for **every** client, whatever `CanViewPii` says. Personal data (email, phone) stays maskable per client |
@@ -245,6 +283,7 @@ Runtime files: `logs/audit-*.log` (one JSON line per question, no result data), 
 | Repair and plan fixes | When the database rejects the model's SQL for a schema reason (SQLSTATE 42…: unknown column, wrong type) the gateway asks the engine once more with `failedSql` and `failedError` (the SQL and the database's message, never rows) and runs the corrected query. A "is it optimized?" question about a search the user described is planned from that search's SQL even when earlier queries exist; only a bare reference ("is this fast?") uses the latest query. Plan summaries state the biggest step instead of declaring a query efficient |
 | Growth questions, ordering, ties | A database question about growth ("ready for 10x more bookings?") carries `growth_factor` (set by the model, 1 otherwise) to `POST /v1/analysis/db-health`, which adds projected rows and size per table and says plainly that it is a projection, not a load test. The engine reports `ordered` (the SQL has an ORDER BY) so the UI can say whether a cut-off chart shows the top rows; the summary never names one of several equal leaders as the winner |
 | Starter questions | `GET /api/suggestions` asks the engine (`POST /v1/schema/suggest`), where the model writes six example questions from the schema documents alone (never data), cached per schema version and table list. The chat's first screen shows them instead of "How many rows are in X?"; on any failure the page keeps its plain defaults |
+| Setup assistant | Operator-only checklist and connection test (`/setup/`, `GET /api/setup`, `POST /api/setup/test-connection`, engine `GET /v1/setup/status`); stores no credentials, changes no configuration, and never repeats the password or the driver's error text |
 | Real-model benchmark | `scripts/e2e/live_bench.py` runs ~45 questions against the real model and a throwaway database, compares each answer with a gold SQL result and counts `correct`, `disclosed` (not right, but said what it assumed or asked) and `confidently_wrong` (target 0), and checks that every figure in a summary is traceable to the data |
 | Chart intent, follow-ups | The model returns a `presentation` hint (trend, comparison, share, ranking, table, auto) judged from the question alone; the UI draws every chart the data supports and orders them by that hint. The engine mixes earlier turns into a question only when it refers back to them (`usedHistory`), so a standalone question is never polluted |
 | Milestone 3 | Saved questions with typed parameters, boards, verified examples and learned glossary in the engine, `CanCurate`, `/v1/sql/check`, library UI |

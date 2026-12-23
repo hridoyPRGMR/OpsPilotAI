@@ -1,117 +1,30 @@
-"""PostgreSQL schema introspection, relationship graph and semantic documents.
+"""Relationship graph, semantic documents and the cached schema snapshot.
 
 Ported from the .NET Schema feature (SchemaExtractorService, RelationshipGraphService,
-SchemaBuilderService). Graph/document builders are pure functions so they are unit-testable
-without a database.
+SchemaBuilderService). Reading the database is the dialect's job; everything here is a pure function over what it
+returned, so it is unit-testable without a database and the same for every database.
 """
 
 import asyncio
 import hashlib
 import logging
-import re
 import time
 from collections import Counter, deque
-from collections.abc import Collection, Iterable, Sequence
-from dataclasses import dataclass
+from collections.abc import Callable, Collection, Iterable, Sequence
+from dataclasses import dataclass, field
 from functools import cached_property
 
-from psycopg.rows import dict_row
-from psycopg_pool import AsyncConnectionPool
-
 from opspilot_ai_engine.contracts import ColumnInfo, Relationship, TableInfo
+from opspilot_ai_engine.dialects.base import Dialect, ansi_quote_ident
 from opspilot_ai_engine.schema_policy import SchemaVisibility
 from opspilot_ai_engine.sql_safety import protected_column_names
 
 log = logging.getLogger(__name__)
 
-# The engine's own tables live in the same database; never index them as user data.
-VECTOR_TABLE = "schema_embeddings"
-EXAMPLES_TABLE = "verified_examples"
-GLOSSARY_TABLE = "learned_glossary"
-# Tables an earlier version created inside the user's database. The engine no longer writes anything there, but old
-# installs still have them, so they stay hidden from the schema the model reads.
-ENGINE_TABLES = (VECTOR_TABLE, EXAMPLES_TABLE, GLOSSARY_TABLE)
-
 Graph = dict[str, list[Relationship]]
 
-_TABLES_SQL = """
-SELECT
-    t.table_name,
-    c.column_name,
-    c.data_type,
-    c.is_nullable,
-    EXISTS (
-        SELECT 1 FROM information_schema.table_constraints tc
-        JOIN information_schema.key_column_usage kcu
-          ON tc.constraint_name = kcu.constraint_name
-         AND tc.table_schema   = kcu.table_schema
-        WHERE tc.table_schema    = c.table_schema
-          AND tc.table_name      = c.table_name
-          AND tc.constraint_type = 'PRIMARY KEY'
-          AND kcu.column_name    = c.column_name
-    ) AS is_primary_key,
-    EXISTS (
-        SELECT 1 FROM information_schema.table_constraints tc
-        JOIN information_schema.key_column_usage kcu
-          ON tc.constraint_name = kcu.constraint_name
-         AND tc.table_schema   = kcu.table_schema
-        WHERE tc.table_schema    = c.table_schema
-          AND tc.table_name      = c.table_name
-          AND tc.constraint_type = 'FOREIGN KEY'
-          AND kcu.column_name    = c.column_name
-    ) AS is_foreign_key,
-    obj_description(format('%%I.%%I', t.table_schema, t.table_name)::regclass, 'pg_class')
-        AS table_comment,
-    col_description(format('%%I.%%I', t.table_schema, t.table_name)::regclass,
-                    c.ordinal_position::int) AS column_comment
-FROM information_schema.tables t
-LEFT JOIN information_schema.columns c
-       ON t.table_name   = c.table_name
-      AND t.table_schema = c.table_schema
-WHERE t.table_schema = %(schema)s
-  AND t.table_type   = 'BASE TABLE'
-  AND t.table_name  <> ALL(%(engine_tables)s)
-  -- Partitions are storage detail: the parent table is the one to query, and dozens of
-  -- near-identical partition documents would drown the real tables in retrieval.
-  AND NOT COALESCE(
-        (SELECT relispartition FROM pg_class
-          WHERE oid = format('%%I.%%I', t.table_schema, t.table_name)::regclass), false)
-ORDER BY t.table_name, c.ordinal_position
-"""
-
-_STATS_SQL = """
-SELECT tablename AS table_name, attname AS column_name,
-       most_common_vals::text::text[] AS vals, most_common_freqs AS freqs
-FROM pg_stats
-WHERE schemaname = %(schema)s
-  AND most_common_vals IS NOT NULL
-  AND cardinality(most_common_vals::text::text[]) <= %(max_values)s
-"""
-
-# Column types that can hold a status / type / flag code.
-_CODE_TYPES = frozenset(
-    {"integer", "smallint", "bigint", "boolean", "text", "character varying", "character", "USER-DEFINED"}
-)
 MAX_HINT_VALUES = 12
 MAX_HINT_LENGTH = 40
-
-_RELATIONSHIPS_SQL = """
-SELECT
-    tc.table_name   AS from_table,
-    kcu.column_name AS from_column,
-    ccu.table_name  AS to_table,
-    ccu.column_name AS to_column
-FROM information_schema.table_constraints tc
-JOIN information_schema.key_column_usage kcu
-  ON tc.constraint_name = kcu.constraint_name
- AND tc.table_schema    = kcu.table_schema
-JOIN information_schema.constraint_column_usage ccu
-  ON ccu.constraint_name = tc.constraint_name
- AND ccu.table_schema    = tc.table_schema
-WHERE tc.constraint_type = 'FOREIGN KEY'
-  AND tc.table_schema    = %(schema)s
-"""
-
 
 # ── Introspection ─────────────────────────────────────────────────────────────
 
@@ -120,6 +33,7 @@ def apply_value_hints(
     tables: list[TableInfo],
     stats: Iterable[tuple[str, str, list[str], list[float]]],
     pii_patterns: Sequence[str],
+    code_types: Collection[str],
 ) -> None:
     """Attach the distinct values of code-like columns (from the planner's statistics) to the columns.
 
@@ -133,52 +47,12 @@ def apply_value_hints(
         if table is None or column_name.lower() in protected or not vals or len(vals) != len(freqs):
             continue
         col = next((c for c in table.columns if c.name == column_name), None)
-        if col is None or col.is_primary_key or col.is_foreign_key or col.data_type not in _CODE_TYPES:
+        if col is None or col.is_primary_key or col.is_foreign_key or col.data_type not in code_types:
             continue
         if sum(freqs) < 0.98 or any(v is None or len(v) > MAX_HINT_LENGTH or "@" in v for v in vals):
             continue
         ranked = sorted(zip(vals, freqs, strict=True), key=lambda p: -p[1])
         col.values = [f"{v} ({round(f * 100)}%)" for v, f in ranked]
-
-
-async def extract_value_hints(
-    pool: AsyncConnectionPool, schema: str
-) -> list[tuple[str, str, list[str], list[float]]]:
-    async with pool.connection() as conn, conn.cursor(row_factory=dict_row) as cur:
-        await cur.execute(_STATS_SQL, {"schema": schema, "max_values": MAX_HINT_VALUES})
-        return [(r["table_name"], r["column_name"], r["vals"], r["freqs"]) for r in await cur.fetchall()]
-
-
-async def extract_tables(pool: AsyncConnectionPool, schema: str) -> list[TableInfo]:
-    async with pool.connection() as conn, conn.cursor(row_factory=dict_row) as cur:
-        await cur.execute(_TABLES_SQL, {"schema": schema, "engine_tables": list(ENGINE_TABLES)})
-        rows = await cur.fetchall()
-
-    tables: dict[str, TableInfo] = {}
-    for row in rows:
-        table = tables.get(row["table_name"])
-        if table is None:
-            table = TableInfo(table_name=row["table_name"], description=row["table_comment"])
-            tables[row["table_name"]] = table
-        if row["column_name"] is not None:
-            table.columns.append(
-                ColumnInfo(
-                    name=row["column_name"],
-                    data_type=row["data_type"],
-                    is_nullable=row["is_nullable"] == "YES",
-                    is_primary_key=row["is_primary_key"],
-                    is_foreign_key=row["is_foreign_key"],
-                    description=row["column_comment"],
-                )
-            )
-    return list(tables.values())
-
-
-async def extract_relationships(pool: AsyncConnectionPool, schema: str) -> list[Relationship]:
-    async with pool.connection() as conn, conn.cursor(row_factory=dict_row) as cur:
-        await cur.execute(_RELATIONSHIPS_SQL, {"schema": schema})
-        rows = await cur.fetchall()
-    return [Relationship(**row) for row in rows]
 
 
 # ── Relationship graph ────────────────────────────────────────────────────────
@@ -288,23 +162,10 @@ def _qualifiers(col: ColumnInfo) -> list[str]:
     return q
 
 
-_SIMPLE_IDENT = re.compile(r"^[a-z_][a-z0-9_]*$")
-_RESERVED = frozenset(
-    "user order group table select from where limit offset column check default end "
-    "desc asc primary references references grant all analyse analyze both case cast "
-    "constraint current_user do else for foreign having in into leading not null on only "
-    "or placeholder session_user some symmetric then to trailing union unique using when".split()
-)
-
-
-def quote_ident(name: str) -> str:
-    """Return the identifier as it must be written in SQL (double-quoted when Postgres needs it)."""
-    if _SIMPLE_IDENT.match(name) and name not in _RESERVED:
-        return name
-    return '"' + name.replace('"', '""') + '"'
-
-
-def build_semantic_document(table: TableInfo, graph: Graph) -> str:
+def build_semantic_document(
+    table: TableInfo, graph: Graph, quote_ident: Callable[[str], str] = ansi_quote_ident
+) -> str:
+    """``quote_ident`` writes names the way the database needs them, so the model copies them as they are."""
     lines = [f"Table: {quote_ident(table.table_name)}"]
     if table.description and table.description.strip():
         lines.append(f"Description: {table.description.strip()}")
@@ -348,10 +209,11 @@ class SchemaSnapshot:
     tables: list[TableInfo]
     relationships: list[Relationship]
     graph: Graph
+    quote_ident: Callable[[str], str] = field(default=ansi_quote_ident, compare=False)
 
     @cached_property
     def _documents(self) -> dict[str, str]:
-        return {t.table_name: build_semantic_document(t, self.graph) for t in self.tables}
+        return {t.table_name: build_semantic_document(t, self.graph, self.quote_ident) for t in self.tables}
 
     def documents(self) -> dict[str, str]:
         return self._documents
@@ -367,11 +229,11 @@ class SchemaSnapshot:
 
 
 class SchemaCatalog:
-    """Introspects the database and caches the result for ``ttl_seconds``."""
+    """Introspects the database (through its dialect) and caches the result for ``ttl_seconds``."""
 
     def __init__(
         self,
-        pool: AsyncConnectionPool,
+        dialect: Dialect,
         schema: str,
         ttl_seconds: int,
         visibility: SchemaVisibility | None = None,
@@ -383,7 +245,7 @@ class SchemaCatalog:
         self._pii_patterns = tuple(pii_patterns)
         self.visibility = visibility or SchemaVisibility()
         self.schema = schema
-        self._pool = pool
+        self._dialect = dialect
         self._schema = schema
         self._ttl = ttl_seconds
         self._lock = asyncio.Lock()
@@ -396,19 +258,22 @@ class SchemaCatalog:
             if self._snapshot is not None and fresh and not refresh:
                 return self._snapshot
 
-            log.info("Introspecting PostgreSQL schema '%s'", self._schema)
-            tables = await extract_tables(self._pool, self._schema)
+            log.info("Introspecting %s schema '%s'", self._dialect.display_name, self._schema)
+            tables = await self._dialect.tables(self._schema)
             if self._value_hints:
                 try:
                     apply_value_hints(
-                        tables, await extract_value_hints(self._pool, self._schema), self._pii_patterns
+                        tables,
+                        await self._dialect.value_statistics(self._schema, MAX_HINT_VALUES),
+                        self._pii_patterns,
+                        self._dialect.code_types,
                     )
                 except Exception:  # statistics are a bonus: never fail the schema because of them
                     log.warning("Column value hints unavailable", exc_info=True)
-            relationships = await extract_relationships(self._pool, self._schema)
+            relationships = await self._dialect.relationships(self._schema)
             tables, relationships = self.visibility.apply(tables, relationships)
             self._snapshot = SchemaSnapshot(
-                tables, relationships, build_graph(tables, relationships)
+                tables, relationships, build_graph(tables, relationships), self._dialect.quote_ident
             )
             self._loaded_at = time.monotonic()
             secrets_hidden = sum(len(v) for v in self.visibility.resolved_secrets.values())

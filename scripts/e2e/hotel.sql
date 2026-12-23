@@ -6,7 +6,7 @@ COMMENT ON COLUMN "Bookings"."Total" IS 'Gross amount in USD before refunds.';
 INSERT INTO "Users" ("Name","Email","Phone","InternalNote") VALUES ('Ana','ana@example.com','555-0101','vip'),('Bo','bo@example.com','555-0102',NULL),('Cy','cy@example.com',NULL,'late payer');
 INSERT INTO "Rooms" ("Number","Type") VALUES ('101','single'),('102','double');
 INSERT INTO "Bookings" ("UserId","RoomId","CheckIn","Total","Status")
-  SELECT u."Id", r."Id", DATE '2026-12-01' + (row_number() over ())::int, 100 + 25*(row_number() over ()), CASE WHEN random() < 0.2 THEN 'Cancelled' ELSE 'Paid' END
+  SELECT u."Id", r."Id", DATE '2026-12-01' + (row_number() over ())::int, 100 + 25*(row_number() over ()), CASE WHEN row_number() over () % 3 = 0 THEN 'Cancelled' ELSE 'Paid' END   -- deterministic: every run has both statuses
   FROM "Users" u CROSS JOIN "Rooms" r;
 -- roles: a read-only reader for the gateway, a narrow analyst, and a read-only login for the engine (it keeps its own
 -- state in a local file and must never need to create anything in this database)

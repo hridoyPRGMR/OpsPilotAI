@@ -1,3 +1,4 @@
+using OpsPilotAI.Infrastructure.Dialects.Postgres;
 using OpsPilotAI.Features.Query.Services;
 using Xunit;
 
@@ -5,7 +6,7 @@ namespace OpsPilotAI.Tests;
 
 public class SqlValidatorTests
 {
-    private readonly SqlValidatorService _validator = new();
+    private readonly PostgresSqlValidator _validator = new();
 
     [Theory]
     [InlineData("SELECT * FROM film LIMIT 5")]
@@ -81,7 +82,7 @@ public class SqlValidatorTests
     [InlineData("pg_typeof", false)]
     [InlineData("pg_size_pretty", false)]
     public void Function_rules(string name, bool denied) =>
-        Assert.Equal(denied, SqlValidatorService.IsDeniedFunction(name));
+        Assert.Equal(denied, PostgresSqlValidator.IsDeniedFunction(name));
 
     [Fact]
     public void EnsureLimit_adds_a_limit_unless_the_query_has_one()
@@ -93,12 +94,12 @@ public class SqlValidatorTests
     }
 }
 
-public class SqlLexerTests
+public class PostgresSqlLexerTests
 {
     [Fact]
     public void Blanks_literals_and_comments_but_keeps_code()
     {
-        var clean = SqlLexer.Sanitize("SELECT 'it''s' /* c */ FROM t -- tail", keepQuotedIdentifiers: false);
+        var clean = PostgresSqlLexer.Sanitize("SELECT 'it''s' /* c */ FROM t -- tail", keepQuotedIdentifiers: false);
         Assert.DoesNotContain("it", clean.Replace("SELECT", "").Replace("FROM", ""));
         Assert.Contains("SELECT", clean);
         Assert.Contains("FROM t", clean);
@@ -108,23 +109,23 @@ public class SqlLexerTests
     [Fact]
     public void Quoted_identifiers_are_kept_or_blanked_on_request()
     {
-        Assert.Contains("\"Delete\"", SqlLexer.Sanitize("SELECT \"Delete\" FROM t", keepQuotedIdentifiers: true));
-        Assert.DoesNotContain("Delete", SqlLexer.Sanitize("SELECT \"Delete\" FROM t", keepQuotedIdentifiers: false));
+        Assert.Contains("\"Delete\"", PostgresSqlLexer.Sanitize("SELECT \"Delete\" FROM t", keepQuotedIdentifiers: true));
+        Assert.DoesNotContain("Delete", PostgresSqlLexer.Sanitize("SELECT \"Delete\" FROM t", keepQuotedIdentifiers: false));
     }
 
     [Fact]
     public void Handles_escape_strings_nested_comments_and_dollar_tags()
     {
-        Assert.DoesNotContain("DROP", SqlLexer.Sanitize(@"SELECT E'it\'s DROP' AS x", false));
-        Assert.DoesNotContain("DROP", SqlLexer.Sanitize("SELECT /* a /* DROP */ b */ 1", false));
-        Assert.DoesNotContain("DROP", SqlLexer.Sanitize("SELECT $body$ DROP $body$ AS x", false));
+        Assert.DoesNotContain("DROP", PostgresSqlLexer.Sanitize(@"SELECT E'it\'s DROP' AS x", false));
+        Assert.DoesNotContain("DROP", PostgresSqlLexer.Sanitize("SELECT /* a /* DROP */ b */ 1", false));
+        Assert.DoesNotContain("DROP", PostgresSqlLexer.Sanitize("SELECT $body$ DROP $body$ AS x", false));
     }
 
     [Fact]
     public void A_dollar_parameter_is_not_a_quote() =>
-        Assert.Equal("SELECT $1", SqlLexer.Sanitize("SELECT $1", false));
+        Assert.Equal("SELECT $1", PostgresSqlLexer.Sanitize("SELECT $1", false));
 
     [Fact]
     public void Unterminated_literals_blank_to_the_end() =>
-        Assert.DoesNotContain("DROP", SqlLexer.Sanitize("SELECT 'oops DROP", false));
+        Assert.DoesNotContain("DROP", PostgresSqlLexer.Sanitize("SELECT 'oops DROP", false));
 }

@@ -3,10 +3,9 @@
 from dataclasses import dataclass
 from typing import Any
 
-from psycopg import Error as PsycopgError
-from psycopg_pool import AsyncConnectionPool
-
-from opspilot_ai_engine.sql_safety import UnsafeSqlError, assert_read_only
+from opspilot_ai_engine.dialects import Dialect
+from opspilot_ai_engine.errors import SqlExecutionError
+from opspilot_ai_engine.sql_safety import UnsafeSqlError
 
 
 @dataclass(frozen=True)
@@ -23,29 +22,18 @@ class ExecutionResult:
 
 class ReadOnlyExecutor:
     """The eval harness's own guard rails, independent of the system under test: the query must
-    pass the read-only check, then runs in a READ ONLY transaction with a statement timeout."""
+    pass the dialect's read-only check, then runs in a read-only transaction with a statement timeout."""
 
-    def __init__(
-        self, pool: AsyncConnectionPool, *, timeout_seconds: float = 30, max_rows: int = 1000
-    ) -> None:
-        self._pool = pool
-        self._timeout_ms = int(timeout_seconds * 1000)
+    def __init__(self, dialect: Dialect, *, timeout_seconds: float = 30, max_rows: int = 1000) -> None:
+        self._dialect = dialect
+        self._timeout = timeout_seconds
         self._max_rows = max_rows
 
     async def run(self, sql: str) -> ExecutionResult:
         try:
-            query = assert_read_only(sql)
-        except UnsafeSqlError as exc:
+            rows, truncated = await self._dialect.run_read_only(
+                sql, timeout_seconds=self._timeout, max_rows=self._max_rows
+            )
+        except (UnsafeSqlError, SqlExecutionError) as exc:
             return ExecutionResult(error=str(exc))
-        try:
-            async with self._pool.connection() as conn, conn.transaction():
-                await conn.execute("SET TRANSACTION READ ONLY")
-                await conn.execute(f"SET LOCAL statement_timeout = {self._timeout_ms}")  # type: ignore[arg-type]
-                cursor = await conn.execute(query)  # type: ignore[arg-type]
-                fetched = await cursor.fetchmany(self._max_rows + 1)
-        except PsycopgError as exc:
-            return ExecutionResult(error=f"{type(exc).__name__}: {exc}".strip())
-        truncated = len(fetched) > self._max_rows
-        return ExecutionResult(
-            rows=[tuple(r) for r in fetched[: self._max_rows]], truncated=truncated
-        )
+        return ExecutionResult(rows=rows, truncated=truncated)

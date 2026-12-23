@@ -1,9 +1,11 @@
 using System.Text.RegularExpressions;
 
-namespace OpsPilotAI.Features.Query.Services;
+using OpsPilotAI.Features.Query.Services;
+
+namespace OpsPilotAI.Infrastructure.Dialects.Postgres;
 
 /// <summary>
-/// Validates that SQL is a single, read-only SELECT/WITH query that calls no dangerous function.
+/// PostgreSQL's check that SQL is a single, read-only SELECT/WITH query that calls no dangerous function.
 ///
 /// The AI engine applies a stricter, parser-based check (see sql_safety.py) before returning
 /// SQL; this is the gateway's own scan so the backend never trusts an upstream service blindly.
@@ -12,7 +14,7 @@ namespace OpsPilotAI.Features.Query.Services;
 /// the READ ONLY transaction and, for strict setups, a least-privilege database role
 /// (see QueryExecutionService). The function rules mirror the engine's — keep them in sync.
 /// </summary>
-public sealed partial class SqlValidatorService : ISqlValidatorService
+public sealed partial class PostgresSqlValidator : ISqlValidatorService
 {
     [GeneratedRegex(@"\b(LIMIT|FETCH\s+(FIRST|NEXT))\b", RegexOptions.IgnoreCase)]
     private static partial Regex LimitRegex();
@@ -57,7 +59,7 @@ public sealed partial class SqlValidatorService : ISqlValidatorService
             return (false, "SQL query is empty.");
 
         // Keywords and semicolons are looked for only outside literals, identifiers and comments.
-        var code = SqlLexer.Sanitize(sql, keepQuotedIdentifiers: false).Trim().TrimEnd(';').Trim();
+        var code = PostgresSqlLexer.Sanitize(sql, keepQuotedIdentifiers: false).Trim().TrimEnd(';').Trim();
 
         if (code.Contains(';'))
             return (false, "Only a single SQL statement is permitted.");
@@ -72,7 +74,7 @@ public sealed partial class SqlValidatorService : ISqlValidatorService
             return (false, "Only SELECT queries are permitted.");
 
         // Function names may be quoted ("pg_read_file"(...)), so keep quoted identifiers here.
-        var withIdentifiers = SqlLexer.Sanitize(sql, keepQuotedIdentifiers: true);
+        var withIdentifiers = PostgresSqlLexer.Sanitize(sql, keepQuotedIdentifiers: true);
         foreach (Match call in CallRegex().Matches(withIdentifiers))
         {
             var name = call.Groups[1].Value.Trim('"').Replace("\"\"", "\"");
@@ -88,7 +90,7 @@ public sealed partial class SqlValidatorService : ISqlValidatorService
         var query = sql.Trim().TrimEnd(';').TrimEnd();
 
         // A LIMIT inside a literal or a subquery's comment must not count as the query's own.
-        return LimitRegex().IsMatch(SqlLexer.Sanitize(query, keepQuotedIdentifiers: false))
+        return LimitRegex().IsMatch(PostgresSqlLexer.Sanitize(query, keepQuotedIdentifiers: false))
             ? $"{query};"
             : $"{query} LIMIT {limit};";
     }

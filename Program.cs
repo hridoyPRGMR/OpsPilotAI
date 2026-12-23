@@ -7,6 +7,7 @@ using Microsoft.Extensions.Http.Resilience;
 using OpsPilotAI.Features.Query.Models;
 using OpsPilotAI.Features.Query.Services;
 using OpsPilotAI.Infrastructure.AiEngine;
+using OpsPilotAI.Infrastructure.Dialects;
 using OpsPilotAI.Infrastructure.Middleware;
 using OpsPilotAI.Infrastructure.Security;
 using Scalar.AspNetCore;
@@ -81,11 +82,19 @@ try
         ?? throw new InvalidOperationException(
             "Connection string 'DefaultConnection' is not configured.");
 
-    builder.Services.AddNpgsqlDataSource(connectionString);
+    // Which database it is decides the connection, the SQL check, the executor, the privilege probe and the setup
+    // words; everything below talks to their interfaces only. See IDatabaseDialect.
+    var dialect = DatabaseDialects.Create(builder.Configuration["Database:Dialect"]);
+    dialect.AddServices(builder.Services, connectionString);
+    Log.Information("Database dialect: {Dialect}", dialect.DisplayName);
 
-    // Least-privilege check of the database user: a startup log line / optional refusal to start,
-    // and a Degraded entry in /healthz.
-    builder.Services.AddSingleton<DbPrivilegeProbe>();
+    builder.Services.AddOptions<OpsPilotAI.Features.Setup.UploadOptions>()
+        .BindConfiguration(OpsPilotAI.Features.Setup.UploadOptions.SectionName)
+        .ValidateDataAnnotations()
+        .ValidateOnStart();
+
+    // The setup assistant (operators only): a checklist and a connection test; it stores nothing.
+    builder.Services.AddScoped<OpsPilotAI.Features.Setup.SetupService>();
     builder.Services.AddHostedService<DbPrivilegeStartupCheck>();
 
     // ── AI engine (Python microservice: schema retrieval + LLM orchestration) ──
@@ -132,8 +141,7 @@ try
     // ── Health checks ──────────────────────────────────────────────────────────
     // /healthz — used by load balancers, Docker, Kubernetes probes.
     // An unreachable AI engine reports Degraded (still HTTP 200) rather than taking the gateway down.
-    builder.Services.AddHealthChecks()
-        .AddNpgSql(connectionString, name: "postgresql", tags: ["db", "ready"])
+    dialect.AddConnectionHealthCheck(builder.Services.AddHealthChecks(), connectionString)
         .AddCheck<AiEngineHealthCheck>("ai-engine", failureStatus: HealthStatus.Degraded, tags: ["ai", "ready"])
         .AddCheck<DbPrivilegeHealthCheck>("db-privileges", failureStatus: HealthStatus.Degraded, tags: ["security"]);
 
@@ -196,12 +204,6 @@ try
 
     // ── Query feature ──────────────────────────────────────────────────────────
     builder.Services.AddScoped<IQueryOrchestrationService, QueryOrchestrationService>();
-
-    // Singleton: stateless validation — no per-request allocation.
-    builder.Services.AddSingleton<ISqlValidatorService, SqlValidatorService>();
-
-    // Scoped: execution needs a fresh DB connection per request.
-    builder.Services.AddScoped<IQueryExecutionService, QueryExecutionService>();
 
     // Who the caller is allowed to be (tables, PII, DB role), PII masking, and the audit trail.
     builder.Services.AddSingleton<IClientProfileProvider, ClientProfileProvider>();
@@ -270,7 +272,7 @@ try
     // which would redirect "/chat/" to itself forever instead of serving index.html.
     app.Use(async (context, next) =>
     {
-        if (context.Request.Path == "/chat" || context.Request.Path == "/boards")
+        if (context.Request.Path == "/chat" || context.Request.Path == "/boards" || context.Request.Path == "/setup")
         {
             context.Response.Redirect(context.Request.Path + "/" + context.Request.QueryString);
             return;

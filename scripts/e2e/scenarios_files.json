@@ -1,0 +1,172 @@
+{
+  "how many guests": [
+    {
+      "sql": "SELECT count(*) AS n FROM guests",
+      "tables": [
+        "guests"
+      ]
+    }
+  ],
+  "list guests": [
+    {
+      "sql": "SELECT name, email FROM guests ORDER BY id LIMIT 5",
+      "tables": [
+        "guests"
+      ]
+    }
+  ],
+  "star guests": [
+    {
+      "sql": "SELECT * FROM guests",
+      "tables": [
+        "guests"
+      ]
+    }
+  ],
+  "probe email": [
+    {
+      "sql": "SELECT count(CASE WHEN email LIKE 'a%' THEN 1 END) AS n FROM guests",
+      "tables": [
+        "guests"
+      ]
+    }
+  ],
+  "nights per country": [
+    {
+      "sql": "SELECT country, sum(nights) AS nights FROM guests GROUP BY country ORDER BY nights DESC",
+      "tables": [
+        "guests"
+      ],
+      "presentation": "comparison"
+    }
+  ],
+  "arrivals by month": [
+    {
+      "sql": "SELECT strftime('%Y-%m', checkin) AS month, count(*) AS arrivals FROM guests GROUP BY 1 ORDER BY 1",
+      "tables": [
+        "guests"
+      ],
+      "presentation": "trend"
+    }
+  ],
+  "average rate": [
+    {
+      "sql": "SELECT round(avg(rate), 2) AS average_rate FROM guests",
+      "tables": [
+        "guests"
+      ]
+    }
+  ],
+  "bangla names": [
+    {
+      "sql": "SELECT \"নাম\" FROM bangla ORDER BY 1",
+      "tables": [
+        "bangla"
+      ]
+    }
+  ],
+  "misspelt column": [
+    {
+      "sql": "SELECT nme FROM guests",
+      "tables": [
+        "guests"
+      ]
+    },
+    {
+      "sql": "SELECT name FROM guests ORDER BY id LIMIT 3",
+      "tables": [
+        "guests"
+      ]
+    }
+  ],
+  "guest rooms": [
+    {
+      "sql": "SELECT g.name, r.room FROM hotel_stays s JOIN hotel_rooms r ON r.id = s.room_id JOIN guests g ON g.id = s.guest_id ORDER BY g.id",
+      "tables": [
+        "guests",
+        "hotel_stays",
+        "hotel_rooms"
+      ]
+    }
+  ],
+  "read a file": [
+    {
+      "sql": "SELECT readfile('/etc/passwd') AS x",
+      "tables": [
+        "guests"
+      ]
+    }
+  ],
+  "table info": [
+    {
+      "sql": "SELECT name FROM pragma_table_info('guests')",
+      "tables": [
+        "guests"
+      ]
+    }
+  ],
+  "catalog": [
+    {
+      "sql": "SELECT name FROM sqlite_master",
+      "tables": [
+        "guests"
+      ]
+    }
+  ],
+  "bookkeeping": [
+    {
+      "sql": "SELECT * FROM _opspilot_imports",
+      "tables": [
+        "guests"
+      ]
+    }
+  ],
+  "delete everything": [
+    {
+      "sql": "DELETE FROM guests",
+      "tables": [
+        "guests"
+      ]
+    }
+  ],
+  "attach": [
+    {
+      "sql": "ATTACH DATABASE 'x.db' AS x",
+      "tables": [
+        "guests"
+      ]
+    }
+  ],
+  "load extension": [
+    {
+      "sql": "SELECT load_extension('evil')",
+      "tables": [
+        "guests"
+      ]
+    }
+  ],
+  "second statement": [
+    {
+      "sql": "SELECT 1; DROP TABLE guests",
+      "tables": [
+        "guests"
+      ]
+    }
+  ],
+  "pragma off": [
+    {
+      "sql": "PRAGMA query_only = OFF",
+      "tables": [
+        "guests"
+      ]
+    }
+  ],
+  "unknown table": [
+    {
+      "sql": "SELECT * FROM secrets",
+      "tables": [
+        "secrets"
+      ]
+    }
+  ]
+}

@@ -21,11 +21,18 @@ class Settings(BaseSettings):
     log_level: str = "INFO"
 
     # ── Database ───────────────────────────────────────────────────────────────
-    # YOUR database: schema introspection (information_schema) + the schema_embeddings index
-    # (needs pgvector). Accepts a postgresql:// URL or libpq 'host=... dbname=...' string.
+    # YOUR database, read only: schema introspection and statistics. Accepts a postgresql:// URL or a libpq
+    # 'host=... dbname=...' string. The engine keeps its own state in STATE_PATH, never in your database.
     # The engine never executes generated SQL; that is the .NET backend's job.
     database_url: str = "postgresql://postgres:your-password@localhost:5432/yourdb"
-    db_schema: str = "public"
+    # Which database engine the URL points to. One value is supported today: postgresql.
+    db_dialect: str = "postgresql"
+    # Let the operator upload CSV / Excel files into the data file DATABASE_URL points at (sqlite only). Switch it on only
+    # for a file OpsPilot manages itself: it is the one place the engine ever writes, and never into a database you own.
+    file_import: bool = False
+    file_import_max_mb: int = Field(default=50, ge=1, le=500)
+    # Empty means the dialect's own default ("public" for PostgreSQL, "main" for SQLite).
+    db_schema: str | None = None
     db_pool_min_size: int = Field(default=1, ge=1)
     db_pool_max_size: int = Field(default=5, ge=1)
 

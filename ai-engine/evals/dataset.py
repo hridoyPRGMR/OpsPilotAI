@@ -7,7 +7,8 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
-from opspilot_ai_engine.sql_safety import assert_read_only
+from opspilot_ai_engine.dialects import Dialect
+from opspilot_ai_engine.sql_safety import UnsafeSqlError
 
 DEFAULT_DATASET = Path(__file__).parent / "datasets" / "golden.jsonl"
 
@@ -52,7 +53,6 @@ class GoldenCase(BaseModel):
                 raise ValueError("expect=sql requires gold_sql.")
             if not self.gold_tables:
                 raise ValueError("expect=sql requires gold_tables.")
-            assert_read_only(self.gold_sql)  # a gold query must pass the engine's own guard
         elif self.gold_sql:
             raise ValueError(f"gold_sql is only allowed with expect=sql (got {self.expect}).")
         return self
@@ -62,7 +62,8 @@ class DatasetError(ValueError):
     pass
 
 
-def load_dataset(path: Path = DEFAULT_DATASET) -> list[GoldenCase]:
+def load_dataset(path: Path = DEFAULT_DATASET, dialect: Dialect | None = None) -> list[GoldenCase]:
+    """With a dialect, every gold query must also pass that database's own read-only guard (no connection is made)."""
     cases: list[GoldenCase] = []
     seen: set[str] = set()
     for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
@@ -72,6 +73,11 @@ def load_dataset(path: Path = DEFAULT_DATASET) -> list[GoldenCase]:
             case = GoldenCase.model_validate(json.loads(line))
         except (json.JSONDecodeError, ValidationError) as exc:
             raise DatasetError(f"{path.name}:{number}: {exc}") from exc
+        if dialect is not None and case.gold_sql:
+            try:
+                dialect.assert_read_only(case.gold_sql)
+            except UnsafeSqlError as exc:
+                raise DatasetError(f"{path.name}:{number}: gold SQL fails the {dialect.display_name} guard: {exc}") from exc
         if case.id in seen:
             raise DatasetError(f"{path.name}:{number}: duplicate id '{case.id}'.")
         seen.add(case.id)

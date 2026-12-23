@@ -33,6 +33,17 @@ public sealed class AiEngineClient(HttpClient http, ILogger<AiEngineClient> logg
     public Task<EngineHealthReport> DatabaseHealthAsync(ClientProfile profile, CancellationToken cancellationToken = default, double growthFactor = 1) =>
         PostAsync<EngineHealthReport>("v1/analysis/db-health", new EngineHealthRequest(profile.AllowedTables, growthFactor), cancellationToken);
 
+    public Task<EngineSetupStatus> SetupStatusAsync(CancellationToken cancellationToken = default) =>
+        SendAsync<EngineSetupStatus>(new HttpRequestMessage(HttpMethod.Get, "v1/setup/status"), cancellationToken);
+
+    public Task<EngineImportResult> ImportFileAsync(string filename, byte[] content, bool replace, CancellationToken cancellationToken = default) =>
+        SendAsync<EngineImportResult>(
+            new HttpRequestMessage(HttpMethod.Post, $"v1/data/import?filename={Uri.EscapeDataString(filename)}&replace={(replace ? "true" : "false")}")
+            {
+                Content = new ByteArrayContent(content) { Headers = { ContentType = new("application/octet-stream") } }
+            },
+            cancellationToken);
+
     public async Task<IReadOnlyList<string>> SuggestQuestionsAsync(ClientProfile profile, CancellationToken cancellationToken = default) =>
         (await PostAsync<EngineSuggestResponse>("v1/schema/suggest", new EngineSuggestRequest(profile.AllowedTables), cancellationToken)).Questions;
 
@@ -113,6 +124,12 @@ public sealed class AiEngineClient(HttpClient http, ILogger<AiEngineClient> logg
 
         logger.LogWarning("AI engine {Method} {Path} failed — {Status}: {Body}",
             request.Method, request.RequestUri, (int)response.StatusCode, raw);
+
+        // The uploaded file itself was refused (unreadable, too big, a table that already exists). The engine wrote the
+        // message for the person who uploaded it.
+        if ((int)response.StatusCode is >= 400 and < 500 && error?.Error is { } rejected &&
+            string.Equals(error.Stage, "DataImport", StringComparison.OrdinalIgnoreCase))
+            return new UploadRejectedException(response.StatusCode, rejected);
 
         // 422 with a stage = expected pipeline failure (no schema, unsafe SQL after retries, ...).
         if (response.StatusCode == HttpStatusCode.UnprocessableEntity &&

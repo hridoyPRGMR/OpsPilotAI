@@ -27,6 +27,7 @@ public sealed class GatewayFactory : WebApplicationFactory<Program>
     public const string HashedKey = "hashed-key-0123456789";
 
     public FakeEngine Engine { get; } = new();
+    public FakeInspector Inspector { get; } = new();
     public FakeExecution Execution { get; } = new();
     public List<AuditEntry> Audit { get; } = [];
     public List<FeedbackEntry> Feedback { get; } = [];
@@ -63,6 +64,8 @@ public sealed class GatewayFactory : WebApplicationFactory<Program>
             services.AddSingleton<IAiEngineClient>(Engine);
             services.RemoveAll<IQueryExecutionService>();
             services.AddSingleton<IQueryExecutionService>(Execution);
+            services.RemoveAll<OpsPilotAI.Features.Setup.IDatabaseInspector>();
+            services.AddSingleton<OpsPilotAI.Features.Setup.IDatabaseInspector>(Inspector);
             services.RemoveAll<IQueryAudit>();
             services.AddSingleton<IQueryAudit>(new ListAudit(Audit));
             services.RemoveAll<IFeedbackStore>();
@@ -132,6 +135,22 @@ public sealed class FakeEngine : IAiEngineClient
         LastProfile = profile;
         LastHistory = history;
         return Task.FromResult(new EngineGenerateSqlResponse(Sql, ["Users"], ["Users"], 0.9, false, null, 1, "fake-model", Masked, "v123", "comparison", history is { Count: > 0 }));
+    }
+
+    public EngineSetupStatus? Status { get; set; } = new(true, null, "public", 3, 3, "fake-llm", null, "fake-embed", 8);
+
+    public Task<EngineSetupStatus> SetupStatusAsync(CancellationToken ct = default) =>
+        Status is { } s ? Task.FromResult(s) : throw new HttpRequestException("engine at http://10.0.0.7:8000 is down");
+
+    public List<(string Name, byte[] Content, bool Replace)> Imported { get; } = [];
+    public Exception? ImportError { get; set; }
+
+    public Task<EngineImportResult> ImportFileAsync(string filename, byte[] content, bool replace, CancellationToken ct = default)
+    {
+        if (ImportError is { } error) throw error;
+        Imported.Add((filename, content, replace));
+        return Task.FromResult(new EngineImportResult(
+            [new EngineImportedTable(Path.GetFileNameWithoutExtension(filename), 1, ["a", "b"], filename, null)], true, null));
     }
 
     public Task<IReadOnlyList<string>> SuggestQuestionsAsync(ClientProfile profile, CancellationToken ct = default) =>

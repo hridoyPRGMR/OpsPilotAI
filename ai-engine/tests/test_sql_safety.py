@@ -1,6 +1,7 @@
 import pytest
 
-from opspilot_ai_engine.sql_safety import UnsafeSqlError, assert_read_only, normalize_sql
+from opspilot_ai_engine.dialects.postgres.guard import assert_read_only, is_ordered
+from opspilot_ai_engine.sql_safety import UnsafeSqlError, normalize_sql
 
 
 @pytest.mark.parametrize(
@@ -38,8 +39,6 @@ def test_normalize_collapses_whitespace() -> None:
 
 
 def test_is_ordered_looks_at_the_outermost_query_only() -> None:
-    from opspilot_ai_engine.sql_safety import is_ordered
-
     assert is_ordered('SELECT a FROM t ORDER BY a DESC LIMIT 5')
     assert not is_ordered('SELECT a FROM t')
     assert not is_ordered('SELECT a FROM (SELECT a FROM t ORDER BY a) q')

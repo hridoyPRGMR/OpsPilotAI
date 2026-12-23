@@ -5,6 +5,7 @@ from typing import Any
 import pytest
 from fastapi.testclient import TestClient
 
+from opspilot_ai_engine.dialects.postgres import PostgresDialect
 from opspilot_ai_engine.generation import SqlGenerator
 from opspilot_ai_engine.learning import Example, matching_terms
 from opspilot_ai_engine.main import Engine, app, get_engine
@@ -16,6 +17,8 @@ from opspilot_ai_engine.schema_policy import (
 )
 from tests.test_generation_api import KEY, FakeLlm, FakeRetriever, answer
 from tests.test_policy import FakeCatalog, match
+
+DIALECT = PostgresDialect("postgresql://never-used/none")  # never connects; gives the guard and the prompt wording
 
 
 class FakeKnowledge:
@@ -60,6 +63,7 @@ def make(llm: FakeLlm, knowledge: FakeKnowledge, catalog: FakeCatalog | None = N
         max_tokens=256,
         max_attempts=1,
         max_rows=100,
+        dialect=DIALECT,
         default_top_k=5,
         catalog=catalog or FakeCatalog(),  # type: ignore[arg-type]
         pii_patterns=split_csv(DEFAULT_PII_COLUMNS),
@@ -68,7 +72,7 @@ def make(llm: FakeLlm, knowledge: FakeKnowledge, catalog: FakeCatalog | None = N
         examples_min_score=0.8,
     )
     engine = Engine(
-        pool=None,
+        dialect=None,
         catalog=None,
         retriever=None,
         generator=generator,
@@ -234,7 +238,8 @@ def test_learning_endpoints_need_the_engine_key() -> None:
 
 
 def test_the_engines_own_tables_are_never_treated_as_user_data() -> None:
-    from opspilot_ai_engine.schema_catalog import _TABLES_SQL, ENGINE_TABLES
+    from opspilot_ai_engine.dialects.postgres.introspection import _TABLES_SQL
+    from opspilot_ai_engine.dialects.postgres.legacy import ENGINE_TABLES
 
     assert set(ENGINE_TABLES) == {"schema_embeddings", "verified_examples", "learned_glossary"}
     assert "engine_tables" in _TABLES_SQL

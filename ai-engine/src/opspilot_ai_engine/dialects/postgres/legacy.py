@@ -3,18 +3,24 @@
 Before the engine had its own state file it stored verified examples and learned definitions in two tables of the
 user's database (``verified_examples``, ``learned_glossary``). This copies them across once, by reading only, so
 nothing taught earlier is lost. The old tables are left where they are: dropping objects in your database is your
-decision, not the engine's. Remove this module once no install still has those tables.
+decision, not the engine's. PostgreSQL is the only database that ever held them. Remove this module once no install still has those tables.
 """
 
 import json
 import logging
 
-from opspilot_ai_engine.schema_catalog import EXAMPLES_TABLE, GLOSSARY_TABLE
 from opspilot_ai_engine.state import StateDb, pack
 
 log = logging.getLogger(__name__)
 
 _MARKER = "legacy_import_done"
+
+# Tables an earlier version created inside the user's database. The engine no longer writes anything there, but old
+# installs still have them, so they stay hidden from the schema the model reads.
+VECTOR_TABLE = "schema_embeddings"
+EXAMPLES_TABLE = "verified_examples"
+GLOSSARY_TABLE = "learned_glossary"
+ENGINE_TABLES = (VECTOR_TABLE, EXAMPLES_TABLE, GLOSSARY_TABLE)
 
 
 async def import_legacy(pool, state: StateDb, dimensions: int) -> None:  # noqa: ANN001 (a psycopg pool, read only)

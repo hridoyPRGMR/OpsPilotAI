@@ -1,5 +1,4 @@
 using System.Diagnostics;
-using Npgsql;
 using OpsPilotAI.Common.Exceptions;
 using OpsPilotAI.Features.Query.Dtos;
 using OpsPilotAI.Features.Query.Models;
@@ -12,7 +11,7 @@ namespace OpsPilotAI.Features.Query.Services;
 /// Orchestrates the text-to-SQL request across the two services:
 ///   1. AI engine (Python): schema retrieval + prompt + LLM generation → SQL or a clarification
 ///   2. Gateway (.NET):     independent SQL validation + LIMIT enforcement
-///   3. Gateway (.NET):     read-only execution against PostgreSQL
+///   3. Gateway (.NET):     read-only execution against your database (through its dialect)
 ///
 /// The intelligence layer never touches user data; the gateway never talks to an LLM.
 /// </summary>
@@ -225,14 +224,13 @@ public sealed class QueryOrchestrationService(
             result = await Run(generatedSql, generation);
         }
         catch (PipelineException ex) when (ex.Stage == PipelineStage.SqlExecution
-                                           && ex.InnerException is PostgresException { SqlState: { } state } pg
-                                           && state.StartsWith("42", StringComparison.Ordinal))
+                                           && ex is { CorrectableByModel: true, DatabaseMessage: { } databaseMessage })
         {
             // The database rejected the query itself (a misspelt column, a wrong type): show the model its own SQL and
             // the database's message once. Schema-level errors only; no row data is involved.
-            logger.LogInformation("Query rejected ({SqlState}: {Message}); asking the model to correct it once", state, pg.MessageText);
+            logger.LogInformation("Query rejected ({Message}); asking the model to correct it once", databaseMessage);
             progress?.Report(new QueryProgress(nameof(PipelineStage.SqlGeneration), "The database rejected the first attempt; correcting it…"));
-            var retry = await aiEngine.GenerateSqlAsync(question, client, history, cancellationToken, generatedSql, pg.MessageText);
+            var retry = await aiEngine.GenerateSqlAsync(question, client, history, cancellationToken, generatedSql, databaseMessage);
             if (string.IsNullOrWhiteSpace(retry.Sql) || retry.ClarificationNeeded)
                 throw;
             sqlSeen(retry.Sql);
