@@ -11,6 +11,21 @@ public class ResultSummarizerTests
         cells.ToDictionary(c => c.Key, c => c.Value);
 
     [Fact]
+    public void Ratings_are_averaged_not_summed_and_big_numbers_get_separators()
+    {
+        var text = ResultSummarizer.Summarize(Rows(
+            Row(("Name", "A"), ("StarRating", 5), ("Bookings", 400000)),
+            Row(("Name", "B"), ("StarRating", 3), ("Bookings", 250000))));
+        Assert.Contains("Bookings: sum 650,000", text);       // the real measure, not the rating
+        Assert.DoesNotContain("StarRating: sum", text);
+
+        var onlyRating = ResultSummarizer.Summarize(Rows(
+            Row(("Name", "A"), ("StarRating", 5)), Row(("Name", "B"), ("StarRating", 3))));
+        Assert.Contains("StarRating: average 4", onlyRating);
+        Assert.DoesNotContain("sum", onlyRating);
+    }
+
+    [Fact]
     public void An_empty_result_says_so() =>
         Assert.Equal("No rows matched.", ResultSummarizer.Summarize([]));
 
@@ -18,7 +33,7 @@ public class ResultSummarizerTests
     public void A_single_value_is_stated_with_its_column()
     {
         var rows = Rows(Row(("total_revenue", 1234.50m)));
-        Assert.Equal("Total revenue: 1234.50", ResultSummarizer.Summarize(rows));
+        Assert.Equal("Total revenue: 1,234.50", ResultSummarizer.Summarize(rows));
     }
 
     [Fact]
@@ -45,10 +60,29 @@ public class ResultSummarizerTests
     }
 
     [Fact]
+    public void A_tie_for_the_highest_value_is_not_presented_as_a_winner()
+    {
+        var rows = Rows(Row(("city", "A"), ("hotels", 50)), Row(("city", "B"), ("hotels", 50)), Row(("city", "C"), ("hotels", 40)));
+        var text = ResultSummarizer.Summarize(rows);
+        Assert.Contains("2 tied at 50", text);
+        Assert.DoesNotContain("Highest: A", text);
+    }
+
+    [Fact]
     public void A_capped_result_is_flagged()
     {
         var rows = Rows(Row(("name", "a")), Row(("name", "b")));
-        Assert.Contains("capped", ResultSummarizer.Summarize(rows, truncated: true));
+        Assert.Equal("Showing the first 2 rows; more exist.", ResultSummarizer.Summarize(rows, truncated: true));
+    }
+
+    [Fact]
+    public void A_capped_result_never_states_a_sum_or_average_of_the_part()
+    {
+        var rows = Rows(Row(("name", "a"), ("revenue", 100m)), Row(("name", "b"), ("revenue", 50m)));
+        var text = ResultSummarizer.Summarize(rows, truncated: true, totalRows: 1500);
+        Assert.Equal("Showing the first 2 of 1,500 rows.", text);
+        Assert.DoesNotContain("sum", text);
+        Assert.DoesNotContain("Highest", text);
     }
 
     [Fact]

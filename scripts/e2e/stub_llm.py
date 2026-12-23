@@ -25,7 +25,11 @@ def embed(text: str) -> list[float]:
 
 def completion(scenarios: dict, messages: list[dict]) -> dict:
     question = next((m["content"] for m in reversed(messages) if m["role"] == "user"
-                     and not m["content"].startswith("Your previous answer was rejected")), "")
+                     and not m["content"].startswith(("Your previous answer was rejected", "The database rejected that query"))), "")
+    if question == "Write the questions.":  # the starter-question request has its own reply shape
+        return {"id": "stub", "object": "chat.completion", "created": 0, "model": "stub", "choices": [{
+            "index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": json.dumps({"questions": [
+                "How many bookings are there?", "Which hotels earn the most?", "Show bookings per month"]})}}]}
     attempt = sum(1 for m in messages if m["role"] == "assistant")
     script = next((v for k, v in scenarios.items() if k in question), None)
     if script is None:
@@ -38,7 +42,9 @@ def completion(scenarios: dict, messages: list[dict]) -> dict:
                     "clarification_needed": True, "clarification_question": step["clarify"]}
         else:
             body = {"sql_query": step["sql"], "tables_used": step.get("tables", ["Bookings"]),
-                    "confidence_score": 0.95, "clarification_needed": False, "clarification_question": ""}
+                    "confidence_score": 0.95, "clarification_needed": False, "clarification_question": "",
+                    "presentation": step.get("presentation", "auto"), "intent": step.get("intent", "data"),
+                    "assumptions": step.get("assumptions", []), "refusal_reason": step.get("refusal_reason", ""), "growth_factor": step.get("growth_factor", 1)}
     return {"id": "stub", "object": "chat.completion", "created": 0, "model": "stub",
             "choices": [{"index": 0, "finish_reason": "stop",
                          "message": {"role": "assistant", "content": json.dumps(body)}}]}

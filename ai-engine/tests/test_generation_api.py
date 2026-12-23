@@ -305,6 +305,79 @@ def test_follow_up_history_reaches_the_prompt_and_the_retrieval_query() -> None:
     assert retriever.last_query == "films released in 2006 and their titles?"
 
 
+def test_a_self_contained_question_ignores_unrelated_history() -> None:
+    llm = FakeLlm([answer("SELECT title FROM film LIMIT 5")])
+    retriever = FakeRetriever([FILM])
+    generator = SqlGenerator(
+        retriever,  # type: ignore[arg-type]
+        llm,  # type: ignore[arg-type]
+        model="m",
+        temperature=0.0,
+        max_tokens=256,
+        max_attempts=1,
+        max_rows=100,
+        default_top_k=5,
+    )
+    engine = Engine(pool=None, catalog=None, retriever=None, generator=generator)  # type: ignore[arg-type]
+    app.dependency_overrides[get_engine] = lambda: engine
+    res = TestClient(app).post(
+        "/v1/sql/generate",
+        json={
+            "question": "show me the film report for august only by year",
+            "history": [{"question": "like an user searching for hotels for booking", "sql": None}],
+        },
+        headers=KEY,
+    )
+    assert res.status_code == 200
+    assert res.json()["usedHistory"] is False
+    assert "CONVERSATION" not in llm.calls[0][0]["content"]
+    assert retriever.last_query == "show me the film report for august only by year"
+
+
+def test_follow_up_cues_are_recognised() -> None:
+    from opspilot_ai_engine.generation import depends_on_history
+
+    for q in ["and their titles?", "only for 2026", "sort it by price", "what about last month", "by year",
+              "show them as a list", "same for hotels"]:
+        assert depends_on_history(q), q
+    for q in ["show me the booking report of august month only by year",
+              "total revenue per hotel for 2026",
+              "how many bookings were cancelled last month",
+              "like an user searching for hotels for booking"]:
+        assert not depends_on_history(q), q
+
+
+def test_the_models_presentation_hint_is_passed_on_and_unknown_values_become_auto() -> None:
+    llm = FakeLlm([answer("SELECT title FROM film LIMIT 5", presentation="trend")])
+    res = make_client(llm).post("/v1/sql/generate", json={"question": "film titles per year"}, headers=KEY)
+    assert res.json()["presentation"] == "trend"
+    llm = FakeLlm([answer("SELECT title FROM film LIMIT 5", presentation="pie-chart-3d")])
+    res = make_client(llm).post("/v1/sql/generate", json={"question": "film titles per year"}, headers=KEY)
+    assert res.json()["presentation"] == "auto"
+
+
+def test_assumptions_are_passed_on_and_tidied() -> None:
+    llm = FakeLlm([answer("SELECT title FROM film LIMIT 5", assumptions=["  \"cancelled\" taken as Status = 2 ", "", 7, "a", "b", "c", "d"])])
+    res = make_client(llm).post("/v1/sql/generate", json={"question": "cancelled films"}, headers=KEY)
+    assert res.json()["assumptions"] == ['"cancelled" taken as Status = 2', "a", "b", "c"]
+
+
+def test_a_refusal_is_not_a_clarification_and_carries_no_sql() -> None:
+    llm = FakeLlm([
+        {
+            "sql_query": "DELETE FROM film",
+            "tables_used": [],
+            "confidence_score": 0.9,
+            "clarification_needed": True,
+            "clarification_question": "Which films?",
+            "refusal_reason": "I can only read data, not delete it.",
+        }
+    ])
+    body = make_client(llm).post("/v1/sql/generate", json={"question": "delete all films"}, headers=KEY).json()
+    assert body["refusalReason"] == "I can only read data, not delete it."
+    assert body["sql"] is None and body["clarificationNeeded"] is False
+
+
 def test_a_null_history_is_the_same_as_none() -> None:
     llm = FakeLlm([answer("SELECT title FROM film LIMIT 5")])
     res = make_client(llm).post(
@@ -326,3 +399,29 @@ def test_history_is_capped() -> None:
         "/v1/sql/generate", json={"question": "and now?", "history": turns}, headers=KEY
     )
     assert res.status_code == 422
+
+
+def test_starter_questions_are_written_from_the_schema_and_cached() -> None:
+    import asyncio
+
+    from opspilot_ai_engine.contracts import Relationship, TableInfo
+    from opspilot_ai_engine.schema_catalog import SchemaSnapshot, build_graph
+
+    tables = [TableInfo(table_name="film", columns=[]), TableInfo(table_name="actor", columns=[])]
+    snapshot = SchemaSnapshot(tables, [Relationship(from_table="film", from_column="a", to_table="actor", to_column="id")],
+                              build_graph(tables, []))
+
+    class Catalog:
+        async def snapshot(self, **_: Any) -> SchemaSnapshot:
+            return snapshot
+
+    llm = FakeLlm([{"questions": ["How many films do we have?", "Which actors appear in the most films?", "x"]}])
+    generator = SqlGenerator(
+        FakeRetriever([FILM]), llm, model="m", temperature=0.0, max_tokens=256, max_attempts=2,  # type: ignore[arg-type]
+        max_rows=100, default_top_k=5, catalog=Catalog(),  # type: ignore[arg-type]
+    )
+    first = asyncio.run(generator.suggest_questions(None))
+    again = asyncio.run(generator.suggest_questions(None))
+    assert first == again == ["How many films do we have?", "Which actors appear in the most films?"]  # too-short "x" dropped
+    assert len(llm.calls) == 1  # the second call came from the cache
+    assert "film" in llm.calls[0][0]["content"] and "SCHEMA" in llm.calls[0][0]["content"]

@@ -65,6 +65,9 @@ public sealed partial class ApiClientKey
     /// </summary>
     public bool CanViewPii { get; init; }
 
+    /// <summary>May teach the engine (verified examples from 👍 ratings and corrections, glossary terms). Default false.</summary>
+    public bool CanCurate { get; init; }
+
     /// <summary>
     /// PostgreSQL role the client's queries run under (SET LOCAL ROLE). The connection user must be
     /// a member of it. Gives a database-enforced limit on top of <see cref="AllowedTables"/>.

@@ -46,7 +46,10 @@ services:
       # What may be shown (comma-separated; empty = no restriction). See "Security" in the README.
       ALLOWED_TABLES:       "${ALLOWED_TABLES:-}"
       HIDDEN_COLUMNS:       "${HIDDEN_COLUMNS:-}"
+      SECRET_COLUMNS:       "${SECRET_COLUMNS:-*password*,*passwd*,*secret*,*token*,*api_key*,*apikey*,*cvv*,*card_number*,*cardnumber*,*credit_card*,*creditcard*}"
       PII_COLUMNS:          "${PII_COLUMNS:-*email*,*phone*,*mobile*,*password*,*passwd*,*secret*,*ssn*,*national_id*,*nationalid*,*passport*,*card_number*,*cardnumber*,*credit_card*,*creditcard*,*cvv*,*iban*,*api_key*,*apikey*,*token*}"
+      # Distinct values of code-like columns (e.g. Status 0/1/2) shown to the model, from planner statistics, never rows
+      COLUMN_VALUE_HINTS:   "${COLUMN_VALUE_HINTS:-true}"
       # Business descriptions and a glossary, e.g. SCHEMA_NOTES_FILE=/app/config/schema-notes.json
       SCHEMA_NOTES_FILE:    "${SCHEMA_NOTES_FILE:-}"
       RETRIEVAL_JOIN_BRIDGES: "${RETRIEVAL_JOIN_BRIDGES:-3}"
@@ -86,6 +89,8 @@ services:
       # The first client is the operator: it sees personal data unmasked unless you turn that off.
       # More clients (people, apps, with their own table lists) can be added; see the README.
       Authentication__ApiKeys__0__CanViewPii:       "${OPSPILOT_CAN_VIEW_PII:-true}"
+      # May teach the engine: 👍 answers become verified examples, definitions can be saved.
+      Authentication__ApiKeys__0__CanCurate:        "${OPSPILOT_CAN_CURATE:-true}"
       Authentication__ApiKeys__0__AllowedTablesCsv: "${OPSPILOT_ALLOWED_TABLES:-}"
       Authentication__ApiKeys__0__DbRole:           "${OPSPILOT_DB_ROLE:-}"
       Security__PiiColumns: "${PII_COLUMNS:-*email*,*phone*,*mobile*,*password*,*passwd*,*secret*,*ssn*,*national_id*,*nationalid*,*passport*,*card_number*,*cardnumber*,*credit_card*,*creditcard*,*cvv*,*iban*,*api_key*,*apikey*,*token*}"
@@ -102,6 +107,9 @@ services:
     volumes:
       # Audit log, feedback and app logs survive restarts and rebuilds.
       - app-logs:/app/logs
+      # Saved questions and boards.
+      - app-data:/app/data
 
 volumes:
   app-logs:
+  app-data:

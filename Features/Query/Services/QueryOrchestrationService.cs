@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using Npgsql;
 using OpsPilotAI.Common.Exceptions;
 using OpsPilotAI.Features.Query.Dtos;
 using OpsPilotAI.Features.Query.Models;
@@ -24,12 +25,33 @@ public sealed class QueryOrchestrationService(
     IOptions<QueryExecutionOptions> executionOptions,
     ILogger<QueryOrchestrationService> logger) : IQueryOrchestrationService
 {
-    public async Task<TextToSqlResult> ExecuteAsync(
+    public Task<TextToSqlResult> ExecuteAsync(
         string question,
         ClientProfile client,
         IProgress<QueryProgress>? progress = null,
         IReadOnlyList<ConversationTurn>? history = null,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default) =>
+        AuditedAsync(question, client, (sqlSeen, modelSeen) =>
+            RunAsync(question, client, history, progress, sqlSeen, modelSeen, cancellationToken));
+
+    public Task<TextToSqlResult> ExecuteSqlAsync(
+        string title, string sql, ClientProfile client, CancellationToken cancellationToken = default) =>
+        AuditedAsync(title, client, async (sqlSeen, modelSeen) =>
+        {
+            modelSeen("saved");
+            sqlSeen(sql);
+            // Saved SQL gets the same guard as anything the model writes, under the caller's *current* profile.
+            var check = await aiEngine.CheckSqlAsync(sql, client, cancellationToken);
+            return await ValidateAndRunAsync(
+                check.Sql, client, relevant: check.TablesUsed, tablesUsed: check.TablesUsed, confidence: 1.0,
+                engineMasked: check.MaskedColumns, schemaVersion: null, model: "saved", contextQuestion: null,
+                presentation: null, progress: null, cancellationToken);
+        });
+
+    private async Task<TextToSqlResult> AuditedAsync(
+        string question,
+        ClientProfile client,
+        Func<Action<string>, Action<string>, Task<TextToSqlResult>> run)
     {
         var started = Stopwatch.GetTimestamp();
         long Elapsed() => (long)Stopwatch.GetElapsedTime(started).TotalMilliseconds;
@@ -38,7 +60,7 @@ public sealed class QueryOrchestrationService(
 
         try
         {
-            var result = await RunAsync(question, client, history, progress, s => sql = s, m => model = m, cancellationToken);
+            var result = await run(s => sql = s, m => model = m);
             audit.Record(new AuditEntry(
                 client.ClientId, question,
                 Outcome: result.ClarificationNeeded ? "clarification" : "ok",
@@ -90,6 +112,18 @@ public sealed class QueryOrchestrationService(
             generation.Model, generation.Attempts, generation.ConfidenceScore,
             string.Join(", ", generation.RelevantTables));
 
+        if (!string.IsNullOrWhiteSpace(generation.RefusalReason))
+        {
+            logger.LogInformation("Request refused by the model: {Reason}", generation.RefusalReason);
+            return new TextToSqlResult
+            {
+                Success    = false,
+                Message    = "The request was refused.",
+                Refusal    = generation.RefusalReason,
+                Model      = generation.Model
+            };
+        }
+
         if (generation.ClarificationNeeded)
         {
             logger.LogInformation("Clarification requested: {Clarification}", generation.ClarificationQuestion);
@@ -101,7 +135,75 @@ public sealed class QueryOrchestrationService(
                 ConfidenceScore       = generation.ConfidenceScore,
                 ClarificationNeeded   = true,
                 ClarificationQuestion = generation.ClarificationQuestion,
-                ContextQuestion       = history is { Count: > 0 } ? history[^1].Question : null
+                ContextQuestion       = generation.UsedHistory && history is { Count: > 0 } ? history[^1].Question : null
+            };
+        }
+
+        // "Is this search optimized?": read the plan of the latest query in the conversation (planned, never executed).
+        if (string.Equals(generation.Intent, "performance", StringComparison.OrdinalIgnoreCase))
+        {
+            // A search the user described is checked as described; only a bare reference ("is this fast?") uses the latest query.
+            var last = string.IsNullOrWhiteSpace(generation.Sql)
+                ? history?.LastOrDefault(t => !string.IsNullOrWhiteSpace(t.Sql))
+                : null;
+            var fromHistory = last is not null;
+            if (last is null)
+            {
+                // No earlier query: the user describes a search they have in mind ("if I search users by room, is it
+                // optimized?"). Draft that search as a normal data question; only its plan is read, it is never run.
+                var drafted = generation;
+                if (string.IsNullOrWhiteSpace(drafted.Sql))
+                    return new TextToSqlResult
+                    {
+                        Success = false,
+                        Message = "Nothing to analyse yet.",
+                        ClarificationNeeded = true,
+                        ClarificationQuestion = drafted.ClarificationNeeded && !string.IsNullOrWhiteSpace(drafted.ClarificationQuestion)
+                            ? drafted.ClarificationQuestion
+                            : "Describe the search (for example: users who booked a given room), or run it first, then ask me whether it is optimized."
+                    };
+                last = new ConversationTurn { Question = question, Sql = drafted.Sql };
+                fromHistory = false;
+            }
+            progress?.Report(new QueryProgress(nameof(PipelineStage.SqlExecution), "Reading the query plan…"));
+            var started = Stopwatch.GetTimestamp();
+            var plan = await aiEngine.QueryPlanAsync(last.Sql!, client, cancellationToken);
+            return new TextToSqlResult
+            {
+                Success         = true,
+                Message         = "Query plan analysis.",
+                ConfidenceScore = generation.ConfidenceScore,
+                Rows            = plan.Tables.Cast<object>().ToList(),
+                RowCount        = plan.Tables.Count,
+                ExecutionTimeMs = (long)Stopwatch.GetElapsedTime(started).TotalMilliseconds,
+                Summary         = plan.Summary,
+                Findings        = plan.Findings.Select(f => new HealthFinding(f.Severity, f.Table, f.Title, f.Detail, f.Suggestion)).ToList(),
+                ValidatedSql    = last.Sql!,
+                ContextQuestion = fromHistory ? last.Question : null,
+                Model           = generation.Model,
+                Presentation    = "ranking"
+            };
+        }
+
+        // A question about the database itself: a fixed analysis of its own statistics, no SQL and no model.
+        if (string.Equals(generation.Intent, "database", StringComparison.OrdinalIgnoreCase))
+        {
+            progress?.Report(new QueryProgress(nameof(PipelineStage.SqlExecution), "Reading the database's own statistics…"));
+            var started = Stopwatch.GetTimestamp();
+            var report = await aiEngine.DatabaseHealthAsync(client, cancellationToken, generation.GrowthFactor);
+            return new TextToSqlResult
+            {
+                Success         = true,
+                Message         = "Database health analysis.",
+                RelevantTables  = report.Tables.Select(t => t.GetValueOrDefault("table")?.ToString() ?? "").Where(n => n.Length > 0).ToList(),
+                ConfidenceScore = generation.ConfidenceScore,
+                Rows            = report.Tables.Cast<object>().ToList(),
+                RowCount        = report.Tables.Count,
+                ExecutionTimeMs = (long)Stopwatch.GetElapsedTime(started).TotalMilliseconds,
+                Summary         = report.Summary,
+                Findings        = report.Findings.Select(f => new HealthFinding(f.Severity, f.Table, f.Title, f.Detail, f.Suggestion)).ToList(),
+                Model           = generation.Model,
+                Presentation    = "ranking"
             };
         }
 
@@ -112,10 +214,53 @@ public sealed class QueryOrchestrationService(
         sqlSeen(generatedSql);
         logger.LogInformation("SQL generated: {Sql}", generatedSql);
 
+        var context = generation.UsedHistory && history is { Count: > 0 } ? history[^1].Question : null;
+        Task<TextToSqlResult> Run(string sql, EngineGenerateSqlResponse g) => ValidateAndRunAsync(
+            sql, client, g.RelevantTables, g.TablesUsed, g.ConfidenceScore,
+            g.MaskedColumns, g.SchemaVersion, g.Model, context, g.Presentation, progress, cancellationToken);
+
+        TextToSqlResult result;
+        try
+        {
+            result = await Run(generatedSql, generation);
+        }
+        catch (PipelineException ex) when (ex.Stage == PipelineStage.SqlExecution
+                                           && ex.InnerException is PostgresException { SqlState: { } state } pg
+                                           && state.StartsWith("42", StringComparison.Ordinal))
+        {
+            // The database rejected the query itself (a misspelt column, a wrong type): show the model its own SQL and
+            // the database's message once. Schema-level errors only; no row data is involved.
+            logger.LogInformation("Query rejected ({SqlState}: {Message}); asking the model to correct it once", state, pg.MessageText);
+            progress?.Report(new QueryProgress(nameof(PipelineStage.SqlGeneration), "The database rejected the first attempt; correcting it…"));
+            var retry = await aiEngine.GenerateSqlAsync(question, client, history, cancellationToken, generatedSql, pg.MessageText);
+            if (string.IsNullOrWhiteSpace(retry.Sql) || retry.ClarificationNeeded)
+                throw;
+            sqlSeen(retry.Sql);
+            generation = retry;
+            result = await Run(retry.Sql, retry);
+        }
+        return result with { Assumptions = generation.Assumptions ?? [], Ordered = generation.Ordered };
+    }
+
+    /// <summary>Stage 2 and 3 for any SQL: validate again, cap the rows, run it read-only, mask, summarise.</summary>
+    private async Task<TextToSqlResult> ValidateAndRunAsync(
+        string generatedSql,
+        ClientProfile client,
+        IReadOnlyList<string> relevant,
+        IReadOnlyList<string> tablesUsed,
+        double confidence,
+        IReadOnlyList<string>? engineMasked,
+        string? schemaVersion,
+        string? model,
+        string? contextQuestion,
+        string? presentation,
+        IProgress<QueryProgress>? progress,
+        CancellationToken cancellationToken)
+    {
         // Stage 2: Validation (never trust the upstream service blindly)
         progress?.Report(new QueryProgress(nameof(PipelineStage.SqlValidation),
-            generation.RelevantTables.Count > 0
-                ? $"Checking the query is safe (tables: {string.Join(", ", generation.RelevantTables)})…"
+            relevant.Count > 0
+                ? $"Checking the query is safe (tables: {string.Join(", ", relevant)})…"
                 : "Checking the query is safe…"));
         var (isValid, validationMessage) = sqlValidator.Validate(generatedSql);
 
@@ -126,16 +271,34 @@ public sealed class QueryOrchestrationService(
                 $"Generated SQL failed safety validation: {validationMessage}");
         }
 
-        var safeSql = sqlValidator.EnsureLimit(generatedSql, executionOptions.Value.MaxRows);
+        // One row more than the cap is fetched, so the executor can tell "exactly the cap" from "more exist".
+        var safeSql = sqlValidator.EnsureLimit(generatedSql, executionOptions.Value.MaxRows + 1);
 
         // Stage 3: Read-only execution
         progress?.Report(new QueryProgress(nameof(PipelineStage.SqlExecution),
             "Running it read-only against your database…"));
         var executionResult = await execution.ExecuteAsync(safeSql, client.DbRole, cancellationToken);
 
+        // When the cap cut the result, count what really exists so no figure is presented as a total of a part.
+        long? totalRows = null;
+        if (executionResult.Truncated)
+        {
+            try
+            {
+                var counted = await execution.ExecuteAsync(
+                    $"SELECT count(*) AS n FROM ({generatedSql.Trim().TrimEnd(';').TrimEnd()}) AS q", client.DbRole, cancellationToken);
+                if (counted.Rows.OfType<IDictionary<string, object?>>().FirstOrDefault()?.Values.FirstOrDefault() is { } n)
+                    totalRows = Convert.ToInt64(n, System.Globalization.CultureInfo.InvariantCulture);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                logger.LogInformation(ex, "Counting the full result failed; the answer will say only that more rows exist");
+            }
+        }
+
         // Personal data is hidden by name here as well, whatever the SQL looked like.
         var masked = masker.Mask(executionResult.Rows, client.CanViewPii);
-        var maskedColumns = (generation.MaskedColumns ?? [])
+        var maskedColumns = (engineMasked ?? [])
             .Concat(masked.MaskedColumns)
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .ToList();
@@ -149,19 +312,22 @@ public sealed class QueryOrchestrationService(
         {
             Success         = true,
             Message         = executionResult.Message,
-            RelevantTables  = generation.RelevantTables,
-            TablesUsed      = generation.TablesUsed,
+            RelevantTables  = relevant,
+            TablesUsed      = tablesUsed,
             GeneratedSql    = generatedSql,
-            ValidatedSql    = safeSql,
-            ConfidenceScore = generation.ConfidenceScore,
+            ValidatedSql    = generatedSql.Trim().TrimEnd(';').TrimEnd() + ";",
+            ConfidenceScore = confidence,
             Rows            = masked.Rows,
             RowCount        = executionResult.RowCount,
             ExecutionTimeMs = executionResult.ExecutionTimeMs,
             MaskedColumns   = maskedColumns,
-            Summary         = ResultSummarizer.Summarize(masked.Rows, executionResult.Message.Contains("truncated")),
-            ContextQuestion = history is { Count: > 0 } ? history[^1].Question : null,
-            SchemaVersion   = generation.SchemaVersion,
-            Model           = generation.Model
+            Truncated       = executionResult.Truncated,
+            TotalRows       = totalRows,
+            Summary         = ResultSummarizer.Summarize(masked.Rows, executionResult.Truncated, totalRows),
+            ContextQuestion = contextQuestion,
+            SchemaVersion   = schemaVersion,
+            Model           = model,
+            Presentation    = presentation
         };
     }
 }

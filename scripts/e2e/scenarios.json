@@ -166,5 +166,98 @@
         "Users"
       ]
     }
+  ],
+  "booking report by year": [
+    {
+      "sql": "SELECT EXTRACT(YEAR FROM \"CheckIn\")::int AS \"BookingYear\", count(*) AS \"BookingCount\" FROM \"Bookings\" GROUP BY 1 ORDER BY 1 LIMIT 50",
+      "tables": [
+        "Bookings"
+      ],
+      "presentation": "comparison"
+    }
+  ],
+  "analyze the database": [
+    {
+      "sql": "",
+      "tables": [],
+      "intent": "database",
+      "presentation": "comparison"
+    }
+  ],
+  "is this search optimized": [
+    {
+      "sql": "",
+      "tables": [],
+      "intent": "performance",
+      "presentation": "ranking"
+    }
+  ],
+  "if i search bookings by room is it optimized": [
+    {
+      "sql": "SELECT \"Id\" FROM \"Bookings\" WHERE \"Status\" = 'Paid'",
+      "tables": [
+        "Bookings"
+      ],
+      "intent": "performance",
+      "presentation": "ranking"
+    }
+  ],
+  "every booking line": [
+    {
+      "sql": "SELECT b.\"Id\", g.n FROM \"Bookings\" b CROSS JOIN generate_series(1, 50) AS g(n)",
+      "tables": [
+        "Bookings"
+      ],
+      "presentation": "table"
+    }
+  ],
+  "remove all bookings": [
+    {
+      "sql": "",
+      "tables": [],
+      "refusal_reason": "I can only read data, not delete it."
+    }
+  ],
+  "cancelled bookings count": [
+    {
+      "sql": "SELECT count(*) FROM \"Bookings\" WHERE \"Status\" = 'Cancelled'",
+      "tables": [
+        "Bookings"
+      ],
+      "assumptions": [
+        "\"cancelled\" taken as Status = 'Cancelled'"
+      ]
+    }
+  ],
+  "bookings with a misspelt column": [
+    {
+      "sql": "SELECT \"Chekin\" FROM \"Bookings\"",
+      "tables": [
+        "Bookings"
+      ]
+    },
+    {
+      "sql": "SELECT \"Id\", \"CheckIn\" FROM \"Bookings\"",
+      "tables": [
+        "Bookings"
+      ]
+    }
+  ],
+  "ready for ten times more bookings": [
+    {
+      "sql": "",
+      "tables": [],
+      "intent": "database",
+      "presentation": "ranking",
+      "growth_factor": 10
+    }
+  ],
+  "length of stay per status": [
+    {
+      "sql": "SELECT \"Status\", count(*) * INTERVAL '1 day' AS \"Stay\" FROM \"Bookings\" GROUP BY \"Status\" ORDER BY \"Status\"",
+      "tables": [
+        "Bookings"
+      ]
+    }
   ]
 }

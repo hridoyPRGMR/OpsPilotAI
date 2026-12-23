@@ -3,7 +3,7 @@ from functools import lru_cache
 from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-from opspilot_ai_engine.schema_policy import DEFAULT_PII_COLUMNS
+from opspilot_ai_engine.schema_policy import DEFAULT_PII_COLUMNS, DEFAULT_SECRET_COLUMNS
 
 
 class Settings(BaseSettings):
@@ -62,6 +62,9 @@ class Settings(BaseSettings):
     # customer and country) are added to the prompt, up to this many. 0 disables.
     retrieval_join_bridges: int = Field(default=3, ge=0, le=10)
     max_result_rows: int = Field(default=100, ge=1)
+    # Verified examples (answers users confirmed) shown to the model as few-shot guidance.
+    examples_per_question: int = Field(default=2, ge=0, le=5)
+    examples_min_score: float = Field(default=0.75, ge=0.0, le=1.0)
 
     # ── What may be shown (comma-separated; empty = no restriction) ────────────
     # Only these tables are introspected, embedded, shown to the model and queryable.
@@ -70,6 +73,13 @@ class Settings(BaseSettings):
     hidden_columns: str = ""
     # Column-name glob patterns treated as personal data; masked for callers without permission.
     pii_columns: str = DEFAULT_PII_COLUMNS
+    # Show the model the few distinct values of code-like columns (integer, boolean, short text with at most
+    # 12 values, e.g. Status 0/1/2) taken from the planner statistics, never rows. Personal-data columns,
+    # keys and long values are excluded. Switch off to keep even these out of the prompt.
+    column_value_hints: bool = True
+    # Column-name patterns holding secrets (password hashes, tokens, keys, card data): hidden from EVERY client, whatever
+    # its CanViewPii. Empty = none.
+    secret_columns: str = DEFAULT_SECRET_COLUMNS
     # JSON file with table/column descriptions and a glossary (see schema_policy.py).
     schema_notes_file: str | None = None
 

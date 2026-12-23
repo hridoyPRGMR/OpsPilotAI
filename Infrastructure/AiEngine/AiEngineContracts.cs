@@ -9,7 +9,9 @@ public sealed record EngineQuestionRequest(
     int? TopK = null,
     IReadOnlyList<string>? AllowedTables = null,
     bool MaskPii = false,
-    IReadOnlyList<EngineHistoryTurn>? History = null);
+    IReadOnlyList<EngineHistoryTurn>? History = null,
+    string? FailedSql = null,
+    string? FailedError = null);
 
 public sealed record EngineHistoryTurn(string Question, string? Sql);
 
@@ -23,7 +25,40 @@ public sealed record EngineGenerateSqlResponse(
     int Attempts,
     string Model,
     IReadOnlyList<string>? MaskedColumns = null,
-    string? SchemaVersion = null);
+    string? SchemaVersion = null,
+    string? Presentation = null,
+    bool UsedHistory = false,
+    string? Intent = null,
+    IReadOnlyList<string>? Assumptions = null,
+    string? RefusalReason = null,
+    bool Ordered = false,
+    double GrowthFactor = 1);
+
+public sealed record EngineHealthRequest(IReadOnlyList<string>? AllowedTables, double GrowthFactor = 1);
+
+public sealed record EngineSuggestRequest(IReadOnlyList<string>? AllowedTables);
+
+public sealed record EngineSuggestResponse(IReadOnlyList<string> Questions);
+
+public sealed record EngineQueryPlanRequest(string Sql, IReadOnlyList<string>? AllowedTables, bool MaskPii);
+
+public sealed record EngineHealthFinding(string Severity, string? Table, string Title, string Detail, string? Suggestion);
+
+public sealed record EngineHealthReport(
+    string Summary,
+    IReadOnlyList<EngineHealthFinding> Findings,
+    IReadOnlyList<Dictionary<string, object?>> Tables);
+
+public sealed record EngineCheckRequest(string Sql, IReadOnlyList<string>? AllowedTables, bool MaskPii);
+
+public sealed record EngineCheckResponse(
+    string Sql,
+    IReadOnlyList<string> TablesUsed,
+    IReadOnlyList<string>? MaskedColumns = null);
+
+public sealed record EngineExampleRequest(string Question, string Sql, string? SchemaVersion);
+
+public sealed record EngineGlossaryRequest(string Term, string Definition);
 
 public sealed record EnginePromptPreview(
     string SystemPrompt,

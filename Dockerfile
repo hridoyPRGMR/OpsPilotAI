@@ -29,8 +29,8 @@ RUN apt-get update \
 
 # Run as non-root. .NET 8+ images ship a built-in "app" user (UID in $APP_UID);
 # the Ubuntu-based .NET 10 image has no addgroup/adduser.
-# The audit, feedback and application logs are written under /app/logs.
-RUN mkdir -p /app/logs && chown $APP_UID /app/logs
+# Logs (audit, feedback, application) go to /app/logs; saved questions and boards to /app/data.
+RUN mkdir -p /app/logs /app/data && chown $APP_UID /app/logs /app/data
 USER $APP_UID
 
 COPY --from=build /app/publish .

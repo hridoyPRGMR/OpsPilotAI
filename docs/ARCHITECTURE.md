@@ -2,7 +2,7 @@
 
 How OpsPilotAI works, drawn so it can be read at a glance. The diagrams are [Mermaid](https://mermaid.js.org/): GitHub, VS Code (Markdown preview with a Mermaid extension) and most Markdown viewers render them. **Keep this file in step with the code** (see [AGENTS.md](../AGENTS.md)).
 
-_Last reviewed against the code: Milestone 2 (security, follow-ups, charts, feedback)._
+_Last reviewed against the code: Milestone 3 plus chart intent, follow-up detection, database health analysis, query-plan analysis, honest answers (truncation, assumptions, refusals), column value hints, one-shot SQL repair, starter questions, a real-model benchmark and always-hidden secret columns._
 
 ## 1. The big picture
 
@@ -22,6 +22,7 @@ flowchart LR
         sum[Summarizer]
         audit[(Audit log<br/>logs/audit-*.log)]
         fb[(Feedback<br/>logs/feedback.jsonl)]
+        lib[(Library<br/>data/library.json<br/>saved questions, boards)]
         auth --> orch --> val --> exec --> mask --> sum
         orch -.-> audit
     end
@@ -32,12 +33,15 @@ flowchart LR
         gen[Generation<br/>prompt, LLM, self-correction]
         guard[SQL guard<br/>PostgreSQL parser]
         ret --> gen --> guard
+        know[(Learning<br/>verified examples, glossary)]
+        know -.-> gen
     end
 
     gw -->|"question, history, allowedTables, maskPii"| eng
-    eng -->|"SQL, tablesUsed, maskedColumns, schemaVersion"| gw
+    eng -->|"SQL, tablesUsed, maskedColumns, schemaVersion, presentation, usedHistory, assumptions, refusalReason"| gw
     gen <-->|OpenAI-compatible API| llm[[LLM + embedding model]]
     ret <-->|schema_embeddings| db[(Your PostgreSQL)]
+    know <-->|verified_examples, learned_glossary| db
     exec -->|SELECT in a READ ONLY transaction| db
     user -.->|rate answers| fb
 ```
@@ -46,7 +50,9 @@ flowchart LR
 |---|---|---|
 | Gateway | repo root (`Controllers/`, `Features/`, `Infrastructure/`) | Identity, policy per client, safety re-check, execution, masking, summary, audit, feedback, the chat page |
 | AI engine | `ai-engine/src/opspilot_ai_engine/` | Schema introspection, retrieval, prompts, the model call, the SQL guard |
-| Chat UI | `wwwroot/chat/index.html` | One static file: charts, formatting, history, feedback buttons |
+| Chat UI | `wwwroot/chat/index.html` | Static page: history, pinning, feedback and definitions |
+| Library UI | `wwwroot/boards/index.html` | Static page: saved questions with parameters, boards, print to PDF |
+| Shared view code | `wwwroot/shared/viz.js`, `viz.css` | Formatting and charts used by both pages |
 | Database | yours | Data (read by the gateway) and the `schema_embeddings` index (written by the engine) |
 
 ## 2. One question, step by step
@@ -73,15 +79,15 @@ sequenceDiagram
     alt rejected
         E->>L: "rejected because ..., try again"
     end
-    E-->>G: sql, tablesUsed, maskedColumns, schemaVersion
+    E-->>G: sql, tablesUsed, maskedColumns, schemaVersion, presentation, usedHistory, assumptions, refusalReason
     alt model asks for detail
         G-->>UI: clarificationNeeded + question
     else SQL produced
-        G->>G: validate again, enforce LIMIT
+        G->>G: validate again, fetch cap+1 rows, count the true total if cut
         G->>D: SET LOCAL ROLE (optional) then run, READ ONLY
         D-->>G: rows
         G->>G: mask by column name, build summary, write audit line
-        G-->>UI: results, summary, contextQuestion, schemaVersion
+        G-->>UI: results, summary, contextQuestion, presentation, schemaVersion, truncated, totalRows, assumptions
         UI->>U: chart or table, summary, feedback buttons
     end
     U->>UI: thumbs up or down
@@ -116,6 +122,7 @@ flowchart LR
     engine[Engine settings] --> e1[ALLOWED_TABLES: hidden from everyone]
     engine --> e2[HIDDEN_COLUMNS: never shown or usable]
     engine --> e3[PII_COLUMNS: which names count as personal]
+    engine --> e5[SECRET_COLUMNS: password hashes, tokens, keys: hidden from every client]
     engine --> e4[SCHEMA_NOTES_FILE: descriptions and glossary]
 ```
 
@@ -129,6 +136,8 @@ flowchart LR
         C1[Controllers<br/>Query, Feedback, Schema, Diagnostics]
         F1[Features/Query/Services<br/>Orchestration, Validator, SqlLexer,<br/>Execution, ResultMasker, ResultSummarizer]
         F2[Features/Feedback<br/>JsonlFeedbackStore]
+        F3[Features/Library<br/>SqlTemplates, JsonLibraryStore]
+        C2[Controllers<br/>Saved, Boards, Glossary]
         I1[Infrastructure/Security<br/>ApiKey auth, ClientProfile,<br/>QueryAudit, DbPrivilegeCheck]
         I2[Infrastructure/AiEngine<br/>typed HTTP client, Polly]
         P[Program.cs<br/>wiring, Serilog, health checks]
@@ -140,18 +149,62 @@ flowchart LR
         S[schema_catalog.py<br/>introspection, documents, version]
         Pol[schema_policy.py<br/>PII defaults, notes, visibility]
         SQ[sql_safety.py<br/>parser based guard]
+        L[learning.py<br/>verified examples, glossary]
     end
     C1 --> F1
     C1 --> F2
+    C2 --> F3
+    C2 --> F1
     F1 --> I2
     I2 --> M
     M --> G --> R --> S
     G --> SQ
+    G --> L
     SQ --> Pol
     S --> Pol
 ```
 
-## 6. Health and operations
+## 6. Saved questions and boards (no model involved)
+
+A pinned answer keeps its checked SQL. Running it later never calls the model, and it is **re-checked under the caller's current profile every time**, so a client that lost access to a table or to personal data loses it for saved questions too.
+
+```mermaid
+flowchart LR
+    pin["Pin an answer<br/>choose constants to make parameters"] --> tpl["Template stored<br/>SQL with placeholders"]
+    tpl --> lib[(library.json<br/>owner = client)]
+    run[Run with values] --> render["Render: values typed and quoted<br/>number, date, text"]
+    lib --> render
+    render --> chk["Engine /v1/sql/check<br/>same guard, caller's profile"]
+    chk --> val[Gateway validator + LIMIT]
+    val --> ex[Read-only execution]
+    ex --> out[Masked rows + summary]
+    board[Board = saved questions] -->|each item on its own, 3 at a time, 60 s each| run
+    out --> view["Chart, table or KPI<br/>one failed item shows an error,<br/>the rest still render"]
+```
+
+Items belong to the client that created them; another client sees "not found". A parameter value that does not fit its type is refused before anything runs.
+
+## 7. The learning loop
+
+```mermaid
+flowchart LR
+    ans[Answer shown] --> rate{Rating}
+    rate -->|correct| ex[SQL of the answer]
+    rate -->|wrong + SQL correction| ex
+    rate -->|wrong + plain words| file[(feedback.jsonl only)]
+    ex -->|client has CanCurate| add["Engine /v1/examples<br/>guard, then embed and store"]
+    add --> store[(verified_examples)]
+    term["Define a term<br/>'revenue = paid, no refunds'"] -->|CanCurate| gl[(learned_glossary)]
+    q[New question] --> sim["Similar examples<br/>cosine over the min score"]
+    store --> sim
+    sim --> vis{"Allowed for this caller?<br/>tables, PII rules"}
+    vis -->|yes| prompt[Few-shot block in the prompt]
+    gl -->|term appears in question| prompt
+```
+
+Only clients with `CanCurate` teach the engine, because it changes answers for everyone. Examples are filtered per caller (an example using a table the caller may not see is never shown), and learning is best effort: if its tables cannot be read, answering continues without it.
+
+## 8. Health and operations
 
 ```mermaid
 flowchart LR
@@ -164,22 +217,33 @@ flowchart LR
     startup[Startup check] -->|RequireLeastPrivilegeDbUser=true| stop[Refuse to start]
 ```
 
-Runtime files: `logs/audit-*.log` (one JSON line per question, no result data), `logs/feedback.jsonl` (ratings with question, SQL, schema version), application logs. In Docker they live in the `app-logs` volume.
+Runtime files: `logs/audit-*.log` (one JSON line per question, no result data), `logs/feedback.jsonl` (ratings with question, SQL, schema version), application logs (Docker volume `app-logs`), and `data/library.json` (saved questions and boards, Docker volume `app-data`). The engine's own tables `schema_embeddings`, `verified_examples` and `learned_glossary` sit in your database and are never shown to the model as user data.
 
-## 7. Tests that pin this down
+## 9. Tests that pin this down
 
 | Level | What | Command |
 |---|---|---|
 | Engine unit | guard, policy, retrieval, generation, evals | `cd ai-engine && uv run pytest -q` |
 | Gateway unit and HTTP | validator, masker, profiles, API with fakes | `dotnet test tests/OpsPilotAI.Tests` |
 | Gateway + PostgreSQL | read-only, timeout, role, privilege check | same, with `OPSPILOT_TEST_PG` and `OPSPILOT_TEST_PG_ADMIN` set |
-| End to end | real engine + gateway + PostgreSQL, scripted model | `python scripts/e2e/run_e2e.py` (`--serve` keeps it running for the browser) |
+| End to end | real engine + gateway + PostgreSQL, scripted model (includes saved questions, boards, learning) | `python scripts/e2e/run_e2e.py` (`--serve` keeps it running for the browser) |
 | Accuracy | golden set against a real model | `python -m evals run` (manual, needs LLM quota) |
 
 ## Change log
 
 | When | Change |
 |---|---|
+| Secret columns | The real-model benchmark found that a client allowed to see personal data could still read `PasswordHash` ("show the password hash of every user"). Secrets are now a separate class from personal data: `SECRET_COLUMNS` (default `*password*`, `*token*`, `*secret*`, `*api_key*`, `*cvv*`, card numbers) are removed from the schema documents the model reads and refused by the SQL guard for **every** client, whatever `CanViewPii` says. Personal data (email, phone) stays maskable per client |
+| Database health | A question about the database itself (`intent: "database"`, judged by the model) runs `POST /v1/analysis/db-health`: fixed read-only catalog queries (sizes, scans, dead rows, index and foreign-key coverage) turned into findings by code. No model sees the result and no user row is read; findings are limited to the caller's tables and are advice only (suggested statements are never executed) |
+| Query plan | A question about the search just run (`intent: "performance"`, e.g. "is this search optimized?") takes the latest SQL from the history, passes it through the engine's parser guard, then calls `POST /v1/analysis/query-plan`: `EXPLAIN (FORMAT JSON)` without ANALYZE, so the engine never executes the query. Code turns the plan into steps and findings (big table read in full for few rows, nested loop over a big scan) with suggested `CREATE INDEX` advice. Without an earlier query the gateway asks the user to run one first |
+| Honest answers | The model no longer adds its own `LIMIT` (it would hide that more rows exist); the gateway fetches one row more than the cap, flags `truncated`, counts the true total with a separate read-only `SELECT count(*)` over the validated SQL (`totalRows`) and states no sum or average of a cut-off result. "Which X has the most" uses `FETCH FIRST … WITH TIES`. The model also returns `assumptions` (choices it made that the user did not state, shown with the answer) and `refusal_reason` (a refusal is its own outcome, not a clarification question) |
+| Column value hints | The schema documents the model reads now list the few distinct values of code-like columns (integer, boolean, short text, at most 12 values, shares in %), e.g. `Status -- values: 0 (33%), 1 (33%), 2 (33%)`, so "cancelled" is not guessed. They come from the planner statistics (`pg_stats`), never from rows; primary and foreign keys, `PII_COLUMNS`, values over 40 characters, anything with `@` and lists that do not cover the rows are left out. `COLUMN_VALUE_HINTS=false` turns it off |
+| Repair and plan fixes | When the database rejects the model's SQL for a schema reason (SQLSTATE 42…: unknown column, wrong type) the gateway asks the engine once more with `failedSql` and `failedError` (the SQL and the database's message, never rows) and runs the corrected query. A "is it optimized?" question about a search the user described is planned from that search's SQL even when earlier queries exist; only a bare reference ("is this fast?") uses the latest query. Plan summaries state the biggest step instead of declaring a query efficient |
+| Growth questions, ordering, ties | A database question about growth ("ready for 10x more bookings?") carries `growth_factor` (set by the model, 1 otherwise) to `POST /v1/analysis/db-health`, which adds projected rows and size per table and says plainly that it is a projection, not a load test. The engine reports `ordered` (the SQL has an ORDER BY) so the UI can say whether a cut-off chart shows the top rows; the summary never names one of several equal leaders as the winner |
+| Starter questions | `GET /api/suggestions` asks the engine (`POST /v1/schema/suggest`), where the model writes six example questions from the schema documents alone (never data), cached per schema version and table list. The chat's first screen shows them instead of "How many rows are in X?"; on any failure the page keeps its plain defaults |
+| Real-model benchmark | `scripts/e2e/live_bench.py` runs ~45 questions against the real model and a throwaway database, compares each answer with a gold SQL result and counts `correct`, `disclosed` (not right, but said what it assumed or asked) and `confidently_wrong` (target 0), and checks that every figure in a summary is traceable to the data |
+| Chart intent, follow-ups | The model returns a `presentation` hint (trend, comparison, share, ranking, table, auto) judged from the question alone; the UI draws every chart the data supports and orders them by that hint. The engine mixes earlier turns into a question only when it refers back to them (`usedHistory`), so a standalone question is never polluted |
+| Milestone 3 | Saved questions with typed parameters, boards, verified examples and learned glossary in the engine, `CanCurate`, `/v1/sql/check`, library UI |
 | Milestone 2 | Follow-up history, code-built summary, charts, feedback endpoint, schema version |
 | Milestone 1 | Parser-based SQL guard, client profiles, PII masking, audit log, privilege check, schema notes, join bridges |
 | Before | Engine split from gateway, retrieval + generation + fallback model, chat UI, eval harness |

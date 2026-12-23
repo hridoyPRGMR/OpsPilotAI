@@ -210,6 +210,8 @@ try
     builder.Services.AddSingleton<IQueryAudit, QueryAudit>();
     builder.Services.Configure<OpsPilotAI.Features.Feedback.FeedbackOptions>(builder.Configuration.GetSection(OpsPilotAI.Features.Feedback.FeedbackOptions.SectionName));
     builder.Services.AddSingleton<OpsPilotAI.Features.Feedback.IFeedbackStore, OpsPilotAI.Features.Feedback.JsonlFeedbackStore>();
+    builder.Services.Configure<OpsPilotAI.Features.Library.LibraryOptions>(builder.Configuration.GetSection(OpsPilotAI.Features.Library.LibraryOptions.SectionName));
+    builder.Services.AddSingleton<OpsPilotAI.Features.Library.ILibraryStore, OpsPilotAI.Features.Library.JsonLibraryStore>();
 
     // ── API / OpenAPI ──────────────────────────────────────────────────────────
     builder.Services.AddControllers();
@@ -268,9 +270,9 @@ try
     // which would redirect "/chat/" to itself forever instead of serving index.html.
     app.Use(async (context, next) =>
     {
-        if (context.Request.Path == "/chat")
+        if (context.Request.Path == "/chat" || context.Request.Path == "/boards")
         {
-            context.Response.Redirect("/chat/" + context.Request.QueryString);
+            context.Response.Redirect(context.Request.Path + "/" + context.Request.QueryString);
             return;
         }
         await next();

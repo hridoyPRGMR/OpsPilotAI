@@ -8,11 +8,13 @@ namespace OpsPilotAI.Infrastructure.Security;
 /// <param name="AllowedTables">Null = no table restriction beyond what the engine shows.</param>
 /// <param name="CanViewPii">False = personal-data columns are masked.</param>
 /// <param name="DbRole">Optional PostgreSQL role the queries run under.</param>
+/// <param name="CanCurate">May teach the engine: confirmed answers become examples, definitions are saved.</param>
 public sealed record ClientProfile(
     string ClientId,
     IReadOnlyList<string>? AllowedTables,
     bool CanViewPii,
-    string? DbRole)
+    string? DbRole,
+    bool CanCurate = false)
 {
     /// <summary>True when the client has no table list and may see personal data: an operator.</summary>
     public bool IsUnrestricted => AllowedTables is null && CanViewPii;
@@ -41,6 +43,6 @@ public sealed class ClientProfileProvider(IOptionsMonitor<ApiKeyAuthOptions> opt
 
         return client is null
             ? ClientProfile.Anonymous
-            : new ClientProfile(client.ClientId, client.EffectiveAllowedTables(), client.CanViewPii, client.DbRole);
+            : new ClientProfile(client.ClientId, client.EffectiveAllowedTables(), client.CanViewPii, client.DbRole, client.CanCurate);
     }
 }

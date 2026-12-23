@@ -66,6 +66,8 @@ Without this nothing else is worth shipping.
 Chart rules: one number -> KPI card; time + number -> line; category + number -> bar (horizontal and top-N if many); parts of a whole (<= 6) -> donut; two numbers -> scatter; otherwise a sortable table. Use one small chart library (Apache ECharts or Chart.js) in the same single-file style as the eval dashboard.
 
 ## Milestone 3: Reusable (the practical replacement for "templates")
+
+**Status: items 1 to 5 implemented and tested; 6 to 9 not started.** Done: saved questions with typed parameters (1, 2), boards with print to PDF (3), verified examples from thumbs-up and SQL corrections plus learned definitions (4, 5; curators only). Deliberately not done yet: scheduled delivery, alerts, data-health packs and Customer 360 (6 to 9), as planned they come after the above is stable; HTML export of a board (print to PDF only); per-item parameter overrides in the board editor (the API accepts them); exporting feedback to the eval set (the file is ready, the converter is not); a report planner. Not measured: whether few-shot examples raise accuracy with a real model (needs LLM quota and a multi-turn/learning eval).
 Heavy template mapping is parked (see below). Most of its value comes from something much cheaper:
 
 1. **Saved questions.** "Pin" any good answer: it stores the question and the **validated SQL**. Re-running it executes the stored SQL directly (no LLM, same logic every time, instant, no rate-limit pressure).

@@ -35,3 +35,12 @@ def test_blocks_unsafe(sql: str, message: str) -> None:
 
 def test_normalize_collapses_whitespace() -> None:
     assert normalize_sql("```\nSELECT\t1\r\n```") == "SELECT 1"
+
+
+def test_is_ordered_looks_at_the_outermost_query_only() -> None:
+    from opspilot_ai_engine.sql_safety import is_ordered
+
+    assert is_ordered('SELECT a FROM t ORDER BY a DESC LIMIT 5')
+    assert not is_ordered('SELECT a FROM t')
+    assert not is_ordered('SELECT a FROM (SELECT a FROM t ORDER BY a) q')
+    assert not is_ordered('DELETE FROM t')

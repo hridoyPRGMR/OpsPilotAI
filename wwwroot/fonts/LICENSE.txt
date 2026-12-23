@@ -1,0 +1,2 @@
+Spline Sans Mono is licensed under the SIL Open Font License 1.1
+(https://openfontlicense.org). The file comes from the Fontsource package on npm.

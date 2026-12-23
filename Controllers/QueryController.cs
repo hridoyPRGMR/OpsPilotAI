@@ -127,20 +127,8 @@ public sealed class QueryController(
         }
     }
 
-    private static QueryResponse ToResponse(string question, TextToSqlResult result) => new(
-        Success:               result.Success,
-        Question:              question,
-        Sql:                   result.ValidatedSql,
-        Results:               result.Rows,
-        RowCount:              result.RowCount,
-        ExecutionTimeMs:       result.ExecutionTimeMs,
-        ClarificationNeeded:   result.ClarificationNeeded,
-        ClarificationQuestion: result.ClarificationQuestion,
-        MaskedColumns:         result.MaskedColumns,
-        Summary:               result.Summary,
-        ContextQuestion:       result.ContextQuestion,
-        SchemaVersion:         result.SchemaVersion,
-        Model:                 result.Model);
+    private static QueryResponse ToResponse(string question, TextToSqlResult result) =>
+        QueryResponseMapper.From(question, result);
 
     /// <summary>Synchronous IProgress: Progress&lt;T&gt; posts to the thread pool and can reorder events.</summary>
     private sealed class ChannelProgress(ChannelWriter<SseEvent> events) : IProgress<QueryProgress>

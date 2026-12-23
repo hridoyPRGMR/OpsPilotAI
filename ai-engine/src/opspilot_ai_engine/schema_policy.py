@@ -20,6 +20,7 @@ Notes file format (all keys optional)::
     }
 """
 
+import fnmatch
 import json
 import logging
 from collections.abc import Iterable, Mapping
@@ -36,6 +37,13 @@ DEFAULT_PII_COLUMNS = (
     "*email*,*phone*,*mobile*,*password*,*passwd*,*secret*,*ssn*,*national_id*,*nationalid*,"
     "*passport*,*card_number*,*cardnumber*,*credit_card*,*creditcard*,*cvv*,*iban*,"
     "*api_key*,*apikey*,*token*"
+)
+
+
+# Columns that hold secrets (password hashes, tokens, keys, card data). Unlike personal data, which a privileged client
+# may see, these are hidden from everyone: never shown to the model, refused in SQL, absent from every result.
+DEFAULT_SECRET_COLUMNS = (
+    "*password*,*passwd*,*secret*,*token*,*api_key*,*apikey*,*cvv*,*card_number*,*cardnumber*,*credit_card*,*creditcard*"
 )
 
 
@@ -89,6 +97,9 @@ class SchemaVisibility:
     allowed_tables: frozenset[str] | None = None
     hidden: Mapping[str, frozenset[str]] = field(default_factory=dict)
     notes: SchemaNotes = field(default_factory=SchemaNotes)
+    # Glob patterns of secret columns (see DEFAULT_SECRET_COLUMNS); resolved against the real columns by apply().
+    secrets: tuple[str, ...] = ()
+    resolved_secrets: dict[str, frozenset[str]] = field(default_factory=dict, compare=False)
 
     @classmethod
     def build(
@@ -96,6 +107,7 @@ class SchemaVisibility:
         allowed_tables: Iterable[str],
         hidden_columns: Iterable[str],
         notes: SchemaNotes,
+        secret_columns: Iterable[str] = (),
     ) -> "SchemaVisibility":
         allowed = frozenset(allowed_tables)
         hidden: dict[str, set[str]] = {t: set(c) for t, c in notes.hidden_columns.items()}
@@ -104,7 +116,7 @@ class SchemaVisibility:
             if not dot or not table or not column:
                 raise ValueError(f"HIDDEN_COLUMNS entries must look like Table.Column: '{entry}'")
             hidden.setdefault(table, set()).add(column.lower())
-        return cls(allowed or None, {t: frozenset(c) for t, c in hidden.items()}, notes)
+        return cls(allowed or None, {t: frozenset(c) for t, c in hidden.items()}, notes, tuple(secret_columns))
 
     def apply(
         self, tables: list[TableInfo], relationships: list[Relationship]
@@ -119,7 +131,14 @@ class SchemaVisibility:
         for table in tables:
             if self.allowed_tables is not None and table.table_name not in self.allowed_tables:
                 continue
-            hidden = self.hidden.get(table.table_name, frozenset())
+            secret = frozenset(
+                c.name.lower()
+                for c in table.columns
+                if any(fnmatch.fnmatchcase(c.name.lower(), p.lower()) for p in self.secrets)
+            )
+            if secret:
+                self.resolved_secrets[table.table_name] = secret
+            hidden = self.hidden.get(table.table_name, frozenset()) | secret
             column_notes = self.notes.columns.get(table.table_name, {})
             columns = [
                 col.model_copy(update={"description": column_notes.get(col.name, col.description)})
@@ -141,4 +160,9 @@ class SchemaVisibility:
         return visible, kept
 
     def hidden_for(self, tables: Iterable[str]) -> dict[str, frozenset[str]]:
-        return {t: self.hidden[t] for t in tables if self.hidden.get(t)}
+        out: dict[str, frozenset[str]] = {}
+        for t in tables:
+            merged = self.hidden.get(t, frozenset()) | self.resolved_secrets.get(t, frozenset())
+            if merged:
+                out[t] = merged
+        return out

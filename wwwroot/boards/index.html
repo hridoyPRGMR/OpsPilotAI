@@ -1,0 +1,222 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>OpsPilot AI · Library</title>
+<link rel="stylesheet" href="../shared/viz.css">
+<style>
+  html, body { min-height: 100%; }
+  .page { max-width: 1120px; margin: 0 auto; padding: 16px 24px 60px; }
+  header { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; padding: 4px 0 8px; }
+  .brand { display: flex; gap: 12px; align-items: center; font-weight: 700; font-size: 18px; letter-spacing: -.01em; }
+  .brand .logo { width: 26px; height: 26px; border-radius: 8px; background: var(--accent); display: grid; place-items: center; }
+  .brand .logo::after { content: ""; width: 10px; height: 10px; border-radius: 50%; background: var(--accent-ink); }
+  .brand .meta { margin: 0; font-weight: 500; }
+  .tabs { display: inline-flex; gap: 2px; margin: 14px 0 22px; padding: 3px; background: var(--soft); border-radius: 12px; }
+  .tabs button { border: 0; background: none; color: var(--ink-2); font: 500 14px var(--sans); padding: 7px 18px; border-radius: 9px; cursor: pointer; }
+  .tabs button:hover { color: var(--ink); background: none; }
+  .tabs button[aria-selected="true"] { background: var(--card); color: var(--ink); box-shadow: 0 1px 3px rgba(0, 0, 0, .12); }
+  .list { display: grid; gap: 14px; }
+  .item { background: var(--card); border: 1px solid var(--rule); border-radius: 16px; box-shadow: var(--shadow); padding: 18px 20px; }
+  .item h3 { margin: 0 0 2px; font-size: 18px; letter-spacing: -.01em; }
+  .item .q { color: var(--faint); font-size: 14px; margin: 0 0 12px; }
+  .row { display: flex; flex-wrap: wrap; gap: 10px; align-items: end; }
+  .row label { display: grid; gap: 3px; font-size: 13px; font-weight: 500; color: var(--ink-2); }
+  input[type=text], input[type=date], input[type=number] { border: 1px solid var(--rule); background: var(--bg); color: var(--ink); border-radius: 10px; padding: 8px 11px; font: inherit; font-size: 14px; }
+  input:focus { outline: 2px solid var(--accent); outline-offset: -1px; }
+  input[type=checkbox] { accent-color: var(--accent); width: 16px; height: 16px; }
+  .out { margin-top: 14px; }
+  .item .card { box-shadow: none; border-radius: 12px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 16px; align-items: start; }
+  .grid .item.wide { grid-column: 1 / -1; }
+  .grid .item h3 { font-size: 15px; color: var(--ink-2); font-weight: 600; margin-bottom: 10px; }
+  .grid .item .card { border: 0; padding-left: 0; padding-right: 0; }
+  .grid .item .big { padding: 4px 0 8px; }
+  .grid .item .chart { padding: 4px 0 0; }
+  .fail { color: var(--bad); background: var(--bad-bg); padding: 10px 14px; border-radius: 12px; font-size: 14px; }
+  .picklist { display: grid; gap: 8px; max-height: 320px; overflow: auto; margin: 10px 0; }
+  .picklist label { display: flex; gap: 10px; align-items: center; font-size: 15px; font-weight: 400; color: var(--ink); }
+  .empty { color: var(--ink-2); padding: 24px 0; font-size: 17px; max-width: 48ch; }
+  .board-title { margin: 10px 0 2px; font: 400 clamp(38px, 6vw, 56px)/1.05 var(--serif); letter-spacing: -.01em; }
+  .dateline { color: var(--faint); font-size: 14px; margin-bottom: 20px; }
+  @media (prefers-reduced-motion: reduce) { * { animation: none !important; } }
+  @media print {
+    .noprint { display: none !important; }
+    body { background: #fff; }
+    .item, .card { break-inside: avoid; box-shadow: none; }
+    .grid { grid-template-columns: 1fr 1fr; }
+    .tablewrap { max-height: none; }
+  }
+</style>
+</head>
+<body>
+<div class="page">
+  <header class="noprint">
+    <div class="brand"><span class="logo"></span><span>OpsPilot AI</span> <span class="meta">Library</span></div>
+    <div><a class="ghost" href="../chat/">Back to chat</a></div>
+  </header>
+
+  <div id="keybox" class="item noprint" hidden>
+    <h3>Connect</h3>
+    <p class="q">Enter your API key (the same one the chat uses). It stays in this tab only.</p>
+    <div class="row"><input id="key-input" type="text" autocomplete="off" spellcheck="false" placeholder="API key" aria-label="API key" style="min-width:260px">
+      <button class="ghost primary" id="key-ok" type="button">Connect</button></div>
+    <p id="key-err" class="fail" hidden></p>
+  </div>
+
+  <div id="app" hidden>
+    <div class="tabs noprint" role="tablist">
+      <button class="ghost" role="tab" id="tab-boards" aria-selected="true" type="button">Boards</button>
+      <button class="ghost" role="tab" id="tab-saved" aria-selected="false" type="button">Saved questions</button>
+    </div>
+    <main id="view"></main>
+  </div>
+</div>
+
+<script src="../shared/viz.js"></script>
+<script>
+"use strict";
+const KEY_STORE = "opspilot.apiKey";
+const $ = id => document.getElementById(id);
+const state = { key: sessionStorage.getItem(KEY_STORE) || "", saved: [], boards: [], tab: "boards" };
+const view = $("view");
+
+async function api(path, opts = {}) {
+  const res = await fetch(path, { ...opts, headers: { "X-Api-Key": state.key, ...(opts.body ? { "Content-Type": "application/json" } : {}) } });
+  if (res.status === 401) { sessionStorage.removeItem(KEY_STORE); state.key = ""; start(); throw new Error("Your API key was not accepted."); }
+  if (res.status === 204) return null;
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(body.message || Object.values(body.errors || {}).flat()[0] || body.title || `Request failed (${res.status}).`);
+  return body;
+}
+const say = (node, text) => node.replaceChildren(h("div", { class: "fail" }, text));
+
+// ── results ────────────────────────────────────────────────────────────────────
+function resultNodes(res, withSql = false) {
+  const rows = res.results || [], cols = rows.length ? Object.keys(rows[0]) : [];
+  const out = [];
+  if (res.summary) out.push(h("p", { class: "summary" }, res.summary));
+  if (res.maskedColumns?.length) out.push(h("p", { class: "meta" }, h("span", { class: "stamp" }, icon("lock"), "Personal data hidden"), res.maskedColumns.join(", ")));
+  out.push(...renderResultView(res));
+  const tools = [];
+  if (withSql) tools.push(h("details", {}, h("summary", {}, "Show SQL"), h("pre", {}, res.sql)));
+  if (rows.length) tools.push(h("button", { class: "ghost noprint", type: "button", onclick: () => downloadCsv(cols, rows) }, "Download CSV"));
+  if (tools.length) out.push(h("div", { class: "row noprint", style: "margin-top:8px" }, tools));
+  return out;
+}
+
+// ── saved questions ────────────────────────────────────────────────────────────
+function paramInput(p) {
+  const type = p.type === "number" ? "number" : p.type === "date" ? "date" : "text";
+  const input = h("input", { type, value: p.default, "aria-label": p.label, ...(type === "number" ? { step: "any" } : {}) });
+  return { input, node: h("label", {}, p.label, input) };
+}
+function savedCard(s) {
+  const out = h("div", { class: "out" });
+  const inputs = Object.fromEntries(s.parameters.map(p => [p.name, paramInput(p)]));
+  const run = async () => {
+    out.replaceChildren(h("p", { class: "meta" }, "Running…"));
+    try {
+      const values = Object.fromEntries(Object.entries(inputs).map(([k, v]) => [k, v.input.value]));
+      const res = await api(`/api/saved/${s.id}/run`, { method: "POST", body: JSON.stringify({ values }) });
+      out.replaceChildren(...resultNodes(res, true));
+    } catch (e) { say(out, e.message); }
+  };
+  const del = async () => {
+    if (!confirm(`Delete “${s.title}”? Boards that use it will show it as missing.`)) return;
+    try { await api(`/api/saved/${s.id}`, { method: "DELETE" }); await load(); render(); } catch (e) { say(out, e.message); }
+  };
+  return h("div", { class: "item" }, h("h3", {}, s.title), h("p", { class: "q" }, s.question),
+    h("div", { class: "row" }, Object.values(inputs).map(i => i.node),
+      h("button", { class: "ghost primary", type: "button", onclick: run }, "Run"),
+      h("button", { class: "ghost danger", type: "button", onclick: del }, "Delete")), out);
+}
+function renderSaved() {
+  if (!state.saved.length) return view.replaceChildren(h("p", { class: "empty" }, "Nothing saved yet. In the chat, click “Save” under a good answer."));
+  view.replaceChildren(h("div", { class: "list" }, state.saved.map(savedCard)));
+}
+
+// ── boards ─────────────────────────────────────────────────────────────────────
+function renderBoards() {
+  const head = h("div", { class: "row noprint", style: "margin-bottom:12px" },
+    h("button", { class: "ghost primary", type: "button", onclick: () => editBoard(null) }, "New board"));
+  if (!state.boards.length) return view.replaceChildren(head, h("p", { class: "empty" }, state.saved.length ? "No boards yet. Create one from your saved questions." : "Save a question from the chat first, then group saved questions into a board."));
+  view.replaceChildren(head, h("div", { class: "list" }, state.boards.map(b => h("div", { class: "item" },
+    h("h3", {}, b.title), h("p", { class: "q" }, `${b.items.length} ${b.items.length === 1 ? "item" : "items"}`),
+    h("div", { class: "row" },
+      h("button", { class: "ghost primary", type: "button", onclick: () => openBoard(b) }, "Open"),
+      h("button", { class: "ghost", type: "button", onclick: () => editBoard(b) }, "Edit"),
+      h("button", { class: "ghost danger", type: "button", onclick: async () => {
+        if (!confirm(`Delete the board “${b.title}”? Its saved questions stay.`)) return;
+        await api(`/api/boards/${b.id}`, { method: "DELETE" }); await load(); render(); } }, "Delete"))))));
+}
+function editBoard(board) {
+  const title = h("input", { type: "text", value: board?.title || "", maxlength: "100", "aria-label": "Board title", style: "min-width:280px" });
+  const chosen = new Set(board?.items.map(i => i.savedId) || []);
+  const order = [...chosen];
+  const boxes = state.saved.map(s => {
+    const c = h("input", { type: "checkbox" }); c.checked = chosen.has(s.id);
+    c.addEventListener("change", () => { if (c.checked) order.push(s.id); else order.splice(order.indexOf(s.id), 1); });
+    return h("label", {}, c, `${s.title}`);
+  });
+  const err = h("p", { class: "fail", hidden: "" });
+  const save = async () => {
+    err.hidden = true;
+    const items = order.filter(id => state.saved.some(s => s.id === id)).map(id => ({ savedId: id, values: board?.items.find(i => i.savedId === id)?.values || null }));
+    try {
+      await api(board ? `/api/boards/${board.id}` : "/api/boards", { method: board ? "PUT" : "POST", body: JSON.stringify({ title: title.value.trim(), items }) });
+      await load(); render();
+    } catch (e) { err.textContent = e.message; err.hidden = false; }
+  };
+  view.replaceChildren(h("div", { class: "item" }, h("h3", {}, board ? "Edit board" : "New board"),
+    h("div", { class: "row" }, h("label", {}, "Title", title)),
+    h("p", { class: "q", style: "margin-top:10px" }, state.saved.length ? "Pick saved questions, in the order they should appear (up to 12). Parameters use their defaults." : "You have no saved questions yet."),
+    h("div", { class: "picklist" }, boxes), err,
+    h("div", { class: "row" }, h("button", { class: "ghost primary", type: "button", onclick: save }, "Save board"),
+      h("button", { class: "ghost", type: "button", onclick: render }, "Cancel"))));
+}
+async function openBoard(b) {
+  view.replaceChildren(h("p", { class: "meta" }, "Running every item…"));
+  try {
+    const run = await api(`/api/boards/${b.id}/run`);
+    const kpi = it => it.ok && (it.result.results || []).length === 1 && Object.keys(it.result.results[0]).length === 1;
+    const cards = run.items.map(it => h("div", { class: "item " + (kpi(it) ? "kpi" : it.ok && (it.result.results?.length || 0) > 8 ? "wide" : "") },
+      h("h3", {}, it.title),
+      it.ok ? resultNodes(it.result) : h("div", { class: "fail" }, it.error)));
+    view.replaceChildren(
+      h("div", { class: "row noprint", style: "margin-bottom:6px" },
+        h("button", { class: "ghost", type: "button", onclick: render }, "← All boards"),
+        h("button", { class: "ghost", type: "button", onclick: () => openBoard(b) }, "Refresh"),
+        h("button", { class: "ghost", type: "button", onclick: () => window.print() }, "Print / Save as PDF")),
+      h("h1", { class: "board-title" }, run.title),
+      h("div", { class: "dateline" }, `${new Date(run.generatedAt).toLocaleDateString(undefined, { weekday: "long", year: "numeric", month: "long", day: "numeric" })} · generated ${new Date(run.generatedAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}`),
+      h("div", { class: "grid" }, cards));
+  } catch (e) { say(view, e.message); }
+}
+
+// ── start ──────────────────────────────────────────────────────────────────────
+function render() { (state.tab === "boards" ? renderBoards : renderSaved)(); }
+async function load() { [state.saved, state.boards] = await Promise.all([api("/api/saved"), api("/api/boards")]); }
+function setTab(tab) {
+  state.tab = tab;
+  $("tab-boards").setAttribute("aria-selected", tab === "boards"); $("tab-saved").setAttribute("aria-selected", tab === "saved");
+  render();
+}
+$("tab-boards").addEventListener("click", () => setTab("boards"));
+$("tab-saved").addEventListener("click", () => setTab("saved"));
+$("key-ok").addEventListener("click", async () => {
+  const candidate = $("key-input").value.trim();
+  const res = await fetch("/api/session", { headers: { "X-Api-Key": candidate } }).catch(() => null);
+  if (res?.ok) { state.key = candidate; sessionStorage.setItem(KEY_STORE, candidate); start(); }
+  else { $("key-err").textContent = res ? "That key was not accepted." : "Could not reach the server."; $("key-err").hidden = false; }
+});
+async function start() {
+  $("keybox").hidden = !!state.key; $("app").hidden = !state.key;
+  if (!state.key) return;
+  try { await load(); setTab(state.tab); } catch (e) { say(view, e.message); }
+}
+start();
+</script>
+</body>
+</html>

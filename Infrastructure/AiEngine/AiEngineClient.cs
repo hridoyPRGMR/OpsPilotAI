@@ -21,17 +21,51 @@ public sealed class AiEngineClient(HttpClient http, ILogger<AiEngineClient> logg
 
     public Task<EngineGenerateSqlResponse> GenerateSqlAsync(
         string question, ClientProfile profile, IReadOnlyList<Features.Query.Dtos.ConversationTurn>? history,
-        CancellationToken cancellationToken = default) =>
-        PostAsync<EngineGenerateSqlResponse>("v1/sql/generate", ToRequest(question, profile, history), cancellationToken);
+        CancellationToken cancellationToken = default, string? failedSql = null, string? failedError = null) =>
+        PostAsync<EngineGenerateSqlResponse>(
+            "v1/sql/generate", ToRequest(question, profile, history, failedSql, failedError), cancellationToken);
+
+    public Task<EngineCheckResponse> CheckSqlAsync(
+        string sql, ClientProfile profile, CancellationToken cancellationToken = default) =>
+        PostAsync<EngineCheckResponse>(
+            "v1/sql/check", new EngineCheckRequest(sql, profile.AllowedTables, !profile.CanViewPii), cancellationToken);
+
+    public Task<EngineHealthReport> DatabaseHealthAsync(ClientProfile profile, CancellationToken cancellationToken = default, double growthFactor = 1) =>
+        PostAsync<EngineHealthReport>("v1/analysis/db-health", new EngineHealthRequest(profile.AllowedTables, growthFactor), cancellationToken);
+
+    public async Task<IReadOnlyList<string>> SuggestQuestionsAsync(ClientProfile profile, CancellationToken cancellationToken = default) =>
+        (await PostAsync<EngineSuggestResponse>("v1/schema/suggest", new EngineSuggestRequest(profile.AllowedTables), cancellationToken)).Questions;
+
+    public Task<EngineHealthReport> QueryPlanAsync(string sql, ClientProfile profile, CancellationToken cancellationToken = default) =>
+        PostAsync<EngineHealthReport>(
+            "v1/analysis/query-plan", new EngineQueryPlanRequest(sql, profile.AllowedTables, !profile.CanViewPii), cancellationToken);
+
+    public async Task AddExampleAsync(
+        string question, string sql, string? schemaVersion, CancellationToken cancellationToken = default) =>
+        await PostAsync<JsonElement>(
+            "v1/examples", new EngineExampleRequest(question, sql, schemaVersion), cancellationToken);
+
+    public async Task PutGlossaryTermAsync(string term, string definition, CancellationToken cancellationToken = default)
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Put, "v1/glossary")
+        {
+            Content = JsonContent.Create(new EngineGlossaryRequest(term, definition), options: Json)
+        };
+        using var response = await http.SendAsync(request, cancellationToken);
+        if (!response.IsSuccessStatusCode)
+            throw await ToExceptionAsync(request, response, cancellationToken);
+    }
 
     public Task<EnginePromptPreview> PreviewPromptAsync(
         string question, ClientProfile profile, CancellationToken cancellationToken = default) =>
         PostAsync<EnginePromptPreview>("v1/sql/prompt", ToRequest(question, profile), cancellationToken);
 
     private static EngineQuestionRequest ToRequest(
-        string question, ClientProfile profile, IReadOnlyList<Features.Query.Dtos.ConversationTurn>? history = null) =>
+        string question, ClientProfile profile, IReadOnlyList<Features.Query.Dtos.ConversationTurn>? history = null,
+        string? failedSql = null, string? failedError = null) =>
         new(question, AllowedTables: profile.AllowedTables, MaskPii: !profile.CanViewPii,
-            History: history?.Select(t => new EngineHistoryTurn(t.Question, t.Sql)).ToList());
+            History: history?.Select(t => new EngineHistoryTurn(t.Question, t.Sql)).ToList(),
+            FailedSql: failedSql, FailedError: failedError);
 
     public async Task<IReadOnlyList<EngineSchemaMatch>> RetrieveSchemaAsync(
         string query, int topK, CancellationToken cancellationToken = default)

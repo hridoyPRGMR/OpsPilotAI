@@ -88,6 +88,7 @@ public class SqlValidatorTests
     {
         Assert.Equal("SELECT 1 LIMIT 100;", _validator.EnsureLimit("SELECT 1;"));
         Assert.Equal("SELECT 1 LIMIT 5;", _validator.EnsureLimit("SELECT 1 LIMIT 5"));
+        Assert.Equal("SELECT 1 FETCH FIRST 1 ROWS WITH TIES;", _validator.EnsureLimit("SELECT 1 FETCH FIRST 1 ROWS WITH TIES"));
         Assert.Equal("SELECT 'limit' AS x LIMIT 7;", _validator.EnsureLimit("SELECT 'limit' AS x", 7));
     }
 }

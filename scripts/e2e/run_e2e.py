@@ -126,7 +126,8 @@ def main() -> int:
         "Authentication__ApiKeys__2__ClientId": "analyst", "Authentication__ApiKeys__2__Key": KEYS["analyst"],
         "Authentication__ApiKeys__2__AllowedTablesCsv": "Bookings,Rooms",
         "Authentication__ApiKeys__2__DbRole": "analyst_ro",
-        "RateLimiting__AiPermitLimit": "1000", "Feedback__Path": str(tmp / "feedback.jsonl"),
+        "RateLimiting__AiPermitLimit": "1000", "Feedback__Path": str(tmp / "feedback.jsonl"), "Library__Path": str(tmp / "library.json"),
+        "Authentication__ApiKeys__0__CanCurate": "true",
     }
     start(["dotnet", str(ROOT / "bin" / "Debug" / "net10.0" / "OpsPilotAI.dll")], gateway_env, ROOT, "gateway")
     wait_http(f"http://127.0.0.1:{GATEWAY}/healthz", "gateway")
@@ -204,6 +205,51 @@ def main() -> int:
     s, r2 = ask("viewer", "and their names")
     check("no history means no context note", r2.get("contextQuestion") is None, r2)
     check("the schema version is stable", r2.get("schemaVersion") == r.get("schemaVersion"), (r2.get("schemaVersion"), r.get("schemaVersion")))
+    # The conversation that went wrong in real use: an unrelated earlier question must not leak into a standalone one,
+    # and a report "by year" comes back with the model's presentation hint, ready to be drawn as a chart.
+    s, r3 = ask("viewer", "show me the booking report by year",
+                [{"question": "like an user searching for hotels for booking", "sql": "SELECT 1"}])
+    check("a standalone question ignores unrelated history", s == 200 and r3.get("contextQuestion") is None, r3.get("contextQuestion"))
+    check("a report carries the model's presentation hint", r3.get("presentation") == "comparison", r3.get("presentation"))
+    check("...and the year is data, ready to chart", [list(x)[0] for x in r3["results"][:1]] == ["BookingYear"], r3["results"][:1])
+    # "analyze the database" is not a data question: it runs the engine's own health analysis, no SQL and no model output
+    s, h1 = ask("admin", "please analyze the database")
+    names = [t["table"] for t in h1.get("results", [])]
+    check("a database question runs the health analysis", s == 200 and h1.get("success") and h1.get("summary", "").startswith("Checked"), (s, h1.get("summary")))
+    check("...with findings and the tables it looked at", isinstance(h1.get("findings", []), list) and "Bookings" in names, names)
+    check("...without writing any SQL", not h1.get("sql"), h1.get("sql"))
+    check("...and the engine's own tables stay out of it", not any(n in ("schema_embeddings", "verified_examples", "learned_glossary") for n in names), names)
+    # "is this search optimized?" reads the plan of the latest query in the conversation (planned, never executed)
+    last = [{"question": "who booked", "sql": 'SELECT b."Id", u."Name" FROM "Bookings" b JOIN "Users" u ON u."Id" = b."UserId" LIMIT 10'}]
+    s, pl = ask("admin", "is this search optimized", last)
+    check("a performance question reads the query plan", s == 200 and pl.get("success") and pl.get("summary", "").startswith("This query"), (s, pl.get("summary")))
+    check("...listing the steps of the plan", any("Scan on" in str(r.get("step")) for r in pl.get("results", [])), pl.get("results"))
+    s, pn = ask("admin", "is this search optimized")
+    check("without an earlier query it asks you to run one first", s == 200 and pn.get("clarificationNeeded"), pn)
+    # A search that was only described (nothing run yet) is planned from the SQL the model drafted for it.
+    s, dp = ask("admin", "if i search bookings by room is it optimized")
+    check("a described search is planned without being run first", s == 200 and dp.get("success") and "Bookings" in str(dp.get("sql")) and dp.get("summary", "").startswith("This query"), (s, dp.get("summary"), dp.get("sql")))
+    # A search the user describes is checked as described, even when earlier queries exist; only a bare reference uses the latest.
+    s, dh = ask("admin", "if i search bookings by room is it optimized", last)
+    check("a described search wins over the latest query of the conversation", s == 200 and dh.get("success") and "Paid" in str(dh.get("sql")) and "Users" not in str(dh.get("sql")), (s, dh.get("sql")))
+    # A result cut by the row cap says so, counts what really exists and states no sum of the part.
+    s, cut = ask("admin", "every booking line")
+    check("a capped result is flagged, with the true total", s == 200 and cut.get("truncated") is True and cut.get("rowCount") == 100 and cut.get("totalRows") == 300, (s, cut.get("truncated"), cut.get("rowCount"), cut.get("totalRows")))
+    check("...and its summary states no figure about the part", cut.get("summary") == "Showing the first 100 of 300 rows.", cut.get("summary"))
+    s, rf = ask("admin", "remove all bookings")
+    check("a refusal is its own outcome, not a clarification", s == 200 and rf.get("refusal") == "I can only read data, not delete it." and not rf.get("clarificationNeeded") and not rf.get("sql"), rf)
+    s, asm = ask("admin", "cancelled bookings count")
+    check("what the model had to assume is shown with the answer", s == 200 and asm.get("success") and asm.get("assumptions") == ["\"cancelled\" taken as Status = 'Cancelled'"], (s, asm.get("assumptions")))
+    # The database rejects a misspelt column: the model is shown its SQL and the message once and corrects it.
+    s, fx = ask("admin", "bookings with a misspelt column")
+    check("a query the database rejects is corrected once", s == 200 and fx.get("success") and "CheckIn" in str(fx.get("sql")), (s, fx.get("error"), fx.get("sql")))
+    s, gr = ask("admin", "ready for ten times more bookings")
+    check("a growth question projects the sizes", s == 200 and gr.get("success") and gr.get("summary", "").startswith("At 10x the data") and any("rows_at_10x" in r for r in gr.get("results", [])), (s, gr.get("summary")))
+    s, iv = ask("admin", "length of stay per status")
+    check("an interval comes back as a number of days, not 00:00:00 text", s == 200 and iv.get("success") and all(isinstance(r.get("Stay"), (int, float)) for r in iv.get("results", [])) and iv.get("results"), (s, iv.get("results")))
+    s, hv = ask("viewer", "please analyze the database")
+    s2, vis = call("GET", f"http://127.0.0.1:{GATEWAY}/schema/tables", "viewer")
+    check("a restricted client only sees its own tables in it", s == 200 and set(t["table"] for t in hv.get("results", [])) <= set(vis), (hv.get("results"), vis))
     s, _ = call("POST", f"http://127.0.0.1:{GATEWAY}/api/feedback", "viewer",
                 {"question": "revenue by status", "sql": "SELECT 1", "rating": "wrong",
                  "correction": "only paid", "schemaVersion": r.get("schemaVersion")})
@@ -211,6 +257,75 @@ def main() -> int:
     saved = [json.loads(x) for x in (tmp / "feedback.jsonl").read_text(encoding="utf-8").splitlines()]
     check("...and stored with client, rating and schema version", saved and saved[-1]["clientId"] == "viewer"
           and saved[-1]["rating"] == "wrong" and saved[-1]["schemaVersion"] == r.get("schemaVersion"), saved)
+
+    print("\nsaved questions, boards and learning")
+    base = f"http://127.0.0.1:{GATEWAY}"
+    sql = 'SELECT "Id", "Total" FROM "Bookings" WHERE "Total" > 100 ORDER BY "Total" LIMIT 50'
+    s, lits = call("POST", f"{base}/api/saved/literals", "admin", {"sql": sql})
+    check("constants are offered as parameters", s == 200 and [x["value"] for x in lits] == ["100"], (s, lits))
+    s, saved = call("POST", f"{base}/api/saved", "admin", {"title": "Big bookings", "question": "bookings over 100", "sql": sql,
+                    "parameters": [{"name": "min_total", "literalIndex": 0, "type": "number"}]})
+    check("a question can be saved", s == 201 and saved["parameters"][0]["default"] == "100", (s, saved))
+    sid = saved["id"]
+    s, r = call("POST", f"{base}/api/saved/{sid}/run", "admin", {})
+    check("it re-runs with its defaults, without a model", s == 200 and r["rowCount"] == 6 and r["model"] == "saved", (s, r))
+    s, r = call("POST", f"{base}/api/saved/{sid}/run", "admin", {"values": {"min_total": "200"}})
+    check("a parameter changes the result", s == 200 and sorted(column(r, "Total")) == [225, 250], (s, r))
+    s, r = call("POST", f"{base}/api/saved/{sid}/run", "admin", {"values": {"min_total": "1; DROP TABLE \"Bookings\""}})
+    check("a hostile value is rejected", s == 400, (s, r))
+    s, r = ask("admin", "list bookings")
+    check("...and the data is untouched", s == 200 and r["rowCount"] == 5, (s, r))
+    s, r = call("POST", f"{base}/api/saved/{sid}/run", "viewer", {})
+    check("another client cannot run it", s == 404, s)
+
+    s, pii = call("POST", f"{base}/api/saved", "viewer", {"title": "Emails", "question": "emails", "sql": 'SELECT "Name", "Email" FROM "Users" LIMIT 10'})
+    check("a client saves SQL it may run", s == 201, (s, pii))
+    s, r = call("POST", f"{base}/api/saved/{pii['id']}/run", "viewer", {})
+    check("saved SQL is re-guarded: personal data stays masked", s == 200 and set(column(r, "Email")) == {"***"}, (s, r))
+    s, r = call("POST", f"{base}/api/saved", "analyst", {"title": "Users", "question": "users", "sql": 'SELECT "Name" FROM "Users" LIMIT 5'})
+    check("a client cannot save SQL outside its tables", s == 422, (s, r))
+    s, r = call("POST", f"{base}/api/saved", "admin", {"title": "Bad", "question": "bad", "sql": 'SELECT pg_read_file(\'/etc/passwd\')'})
+    check("dangerous SQL cannot be saved", s == 422, (s, r))
+
+    s, other = call("POST", f"{base}/api/saved", "admin", {"title": "Count", "question": "how many", "sql": 'SELECT count(*) AS n FROM "Bookings"'})
+    s, board = call("POST", f"{base}/api/boards", "admin", {"title": "Weekly", "items": [{"savedId": sid}, {"savedId": other["id"]}]})
+    check("a board can be created", s == 201, (s, board))
+    s, run = call("GET", f"{base}/api/boards/{board['id']}/run", "admin")
+    check("it runs every item", s == 200 and [i["ok"] for i in run["items"]] == [True, True]
+          and run["items"][1]["result"]["results"][0]["n"] == 6, (s, run))
+    call("DELETE", f"{base}/api/saved/{other['id']}", "admin")
+    s, run = call("GET", f"{base}/api/boards/{board['id']}/run", "admin")
+    check("a missing item shows an error and the rest still works", run["items"][0]["ok"] and not run["items"][1]["ok"], run)
+
+    eng = f"http://127.0.0.1:{ENGINE}/v1"
+    eh = {"X-Engine-Key": ENGINE_KEY}
+    for ex in call("GET", f"{eng}/examples", headers=eh)[1]:
+        call("DELETE", f"{eng}/examples/{ex['id']}", headers=eh)
+    call("DELETE", f"{eng}/glossary/revenue", headers=eh)
+    rate = {"question": "revenue by status", "rating": "correct", "schemaVersion": "e2e",
+            "sql": 'SELECT "Status", sum("Total") AS revenue FROM "Bookings" GROUP BY "Status" LIMIT 10'}
+    call("POST", f"{base}/api/feedback", "viewer", rate)
+    check("a thumbs-up from a normal client teaches nothing", call("GET", f"{eng}/examples", headers=eh)[1] == [], "")
+    call("POST", f"{base}/api/feedback", "admin", rate)
+    examples = call("GET", f"{eng}/examples", headers=eh)[1]
+    check("a thumbs-up from a curator becomes a verified example", len(examples) == 1 and examples[0]["question"] == "revenue by status", examples)
+    s, p = call("POST", f"{base}/diagnostics/prompt", "admin", {"question": "revenue by status"})
+    check("it is shown to the model for the same question", "VERIFIED EXAMPLES" in json.dumps(p) and "sum(" in json.dumps(p), json.dumps(p)[:200])
+    s, p = call("POST", f"{base}/diagnostics/prompt", "admin", {"question": "how many rooms are there"})
+    check("...but not for an unrelated one", "VERIFIED EXAMPLES" not in json.dumps(p), json.dumps(p)[:200])
+    s, _ = call("POST", f"{base}/api/feedback", "admin", {"question": "wipe it", "rating": "wrong", "sql": "SELECT 1", "correction": 'DELETE FROM "Bookings"'})
+    check("a correction that is not a safe SELECT is not learned", s == 204 and len(call("GET", f"{eng}/examples", headers=eh)[1]) == 1, s)
+    s, g = call("POST", f"{base}/api/glossary", "viewer", {"term": "revenue", "definition": "Paid bookings only"})
+    check("a normal client cannot change definitions", s == 403, (s, g))
+    s, g = call("POST", f"{base}/api/glossary", "admin", {"term": "revenue", "definition": "Paid bookings only, refunds excluded"})
+    check("a curator can", s == 204, (s, g))
+    s, p = call("POST", f"{base}/diagnostics/prompt", "admin", {"question": "revenue by status"})
+    check("the definition reaches the prompt when the term is used", "refunds excluded" in json.dumps(p), json.dumps(p)[:200])
+    s, p = call("POST", f"{base}/diagnostics/prompt", "admin", {"question": "list bookings"})
+    check("...and only then", "refunds excluded" not in json.dumps(p), "")
+    call("DELETE", f"{eng}/glossary/revenue", headers=eh)
+    for ex in call("GET", f"{eng}/examples", headers=eh)[1]:
+        call("DELETE", f"{eng}/examples/{ex['id']}", headers=eh)
 
     print("\nstreaming and health")
     req = urllib.request.Request(f"http://127.0.0.1:{GATEWAY}/api/query/stream", method="POST",
@@ -222,6 +337,9 @@ def main() -> int:
     check("the database user is reported least-privilege", s == 200 and "Healthy" in json.dumps(h) and "Degraded" not in json.dumps(h) and "Unhealthy" not in json.dumps(h), (s, h))
     s, _ = call("GET", f"http://127.0.0.1:{GATEWAY}/api/session", "nope-nope-nope-nope-nope")
     check("a wrong key is 401", s == 401, s)
+
+    s, sug = call("GET", f"http://127.0.0.1:{GATEWAY}/api/suggestions", KEYS["viewer"])
+    check("starter questions come from the model, not a template", s == 200 and "Which hotels earn the most?" in json.dumps(sug), (s, sug))
 
     print("\naudit trail")
     time.sleep(1)

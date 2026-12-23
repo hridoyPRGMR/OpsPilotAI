@@ -175,3 +175,64 @@ def test_retriever_appends_bridges_after_the_similarity_results() -> None:
         ]
 
     asyncio.run(scenario())
+
+
+def test_value_hints_describe_code_columns_but_not_keys_pii_or_partial_lists() -> None:
+    from opspilot_ai_engine.contracts import ColumnInfo, TableInfo
+    from opspilot_ai_engine.schema_catalog import apply_value_hints, build_semantic_document
+
+    table = TableInfo(
+        table_name="Bookings",
+        columns=[
+            ColumnInfo(name="Id", data_type="uuid", is_primary_key=True),
+            ColumnInfo(name="Status", data_type="integer"),
+            ColumnInfo(name="Phone", data_type="text"),
+            ColumnInfo(name="Note", data_type="text"),
+            ColumnInfo(name="UserId", data_type="integer", is_foreign_key=True),
+            ColumnInfo(name="Kind", data_type="text"),
+        ],
+    )
+    stats = [
+        ("Bookings", "Status", ["0", "1", "2"], [0.5, 0.3, 0.2]),
+        ("Bookings", "Phone", ["a", "b"], [0.5, 0.5]),  # personal data by name
+        ("Bookings", "Note", ["x", "y"], [0.2, 0.1]),  # the list does not cover the rows
+        ("Bookings", "UserId", ["1", "2"], [0.5, 0.5]),  # a key
+        ("Bookings", "Kind", ["a@b.com", "c"], [0.5, 0.5]),  # looks like an address
+    ]
+    apply_value_hints([table], stats, ["*phone*"])
+    by = {c.name: c.values for c in table.columns}
+    assert by["Status"] == ["0 (50%)", "1 (30%)", "2 (20%)"]
+    assert by["Phone"] == by["Note"] == by["UserId"] == by["Kind"] == []
+    doc = build_semantic_document(table, {})
+    assert '"Status" (integer) -- values: 0 (50%), 1 (30%), 2 (20%)' in doc
+
+
+def test_secret_columns_are_hidden_from_the_schema_and_the_guard_for_every_client() -> None:
+    from opspilot_ai_engine.schema_policy import (
+        DEFAULT_SECRET_COLUMNS,
+        SchemaNotes,
+        SchemaVisibility,
+        split_csv,
+    )
+
+    tables = [
+        TableInfo(
+            table_name="Users",
+            columns=[_col("Id", pk=True), _col("Email"), _col("PasswordHash"), _col("RefreshToken"), _col("Name")],
+        )
+    ]
+    visibility = SchemaVisibility.build([], [], SchemaNotes(), split_csv(DEFAULT_SECRET_COLUMNS))
+    visible, _ = visibility.apply(tables, [])
+    names = [c.name for c in visible[0].columns]
+    assert names == ["Id", "Email", "Name"]  # Email is personal data (masked per client), not a secret
+    assert visibility.hidden_for(["Users"]) == {"Users": frozenset({"passwordhash", "refreshtoken"})}
+
+
+def test_no_secret_patterns_means_nothing_extra_is_hidden() -> None:
+    from opspilot_ai_engine.schema_policy import SchemaNotes, SchemaVisibility
+
+    tables = [TableInfo(table_name="Users", columns=[_col("Id"), _col("PasswordHash")])]
+    visibility = SchemaVisibility.build([], [], SchemaNotes(), [])
+    visible, _ = visibility.apply(tables, [])
+    assert len(visible[0].columns) == 2
+    assert visibility.hidden_for(["Users"]) == {}

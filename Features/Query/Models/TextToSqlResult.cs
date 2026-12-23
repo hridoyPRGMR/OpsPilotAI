@@ -18,10 +18,26 @@ public sealed record TextToSqlResult
     public string? ClarificationQuestion { get; init; }
     public IReadOnlyList<object> Rows { get; init; } = [];
     public int RowCount { get; init; }
+    /// <summary>The row cap cut the result: more rows exist than were returned.</summary>
+    public bool Truncated { get; init; }
+    /// <summary>The SQL has an ORDER BY, so a cut-off result shows its top rows.</summary>
+    public bool Ordered { get; init; }
+    /// <summary>Choices the model made that the user did not state (a column, a date, a definition).</summary>
+    public IReadOnlyList<string> Assumptions { get; init; } = [];
+    /// <summary>Why the request was refused (it is not a question that more detail would fix).</summary>
+    public string? Refusal { get; init; }
+    /// <summary>The true number of rows when the result was cut (counted separately), else null.</summary>
+    public long? TotalRows { get; init; }
     public long ExecutionTimeMs { get; init; }
     public IReadOnlyList<string> MaskedColumns { get; init; } = [];
     public string? Summary { get; init; }
     public string? SchemaVersion { get; init; }
     public string? Model { get; init; }
     public string? ContextQuestion { get; init; }
+    /// <summary>How the answer reads best (trend, comparison, share, ranking, table, auto), as the model judged from the question.</summary>
+    public string? Presentation { get; init; }
+    /// <summary>Findings of a database health analysis (empty for ordinary data questions).</summary>
+    public IReadOnlyList<HealthFinding> Findings { get; init; } = [];
 }
+
+public sealed record HealthFinding(string Severity, string? Table, string Title, string Detail, string? Suggestion);

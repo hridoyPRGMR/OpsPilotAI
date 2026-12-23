@@ -20,11 +20,15 @@ from psycopg_pool import AsyncConnectionPool
 
 from opspilot_ai_engine.contracts import ColumnInfo, Relationship, TableInfo
 from opspilot_ai_engine.schema_policy import SchemaVisibility
+from opspilot_ai_engine.sql_safety import protected_column_names
 
 log = logging.getLogger(__name__)
 
-# The engine's own vector table lives in the same database; never index it as user data.
+# The engine's own tables live in the same database; never index them as user data.
 VECTOR_TABLE = "schema_embeddings"
+EXAMPLES_TABLE = "verified_examples"
+GLOSSARY_TABLE = "learned_glossary"
+ENGINE_TABLES = (VECTOR_TABLE, EXAMPLES_TABLE, GLOSSARY_TABLE)
 
 Graph = dict[str, list[Relationship]]
 
@@ -64,7 +68,7 @@ LEFT JOIN information_schema.columns c
       AND t.table_schema = c.table_schema
 WHERE t.table_schema = %(schema)s
   AND t.table_type   = 'BASE TABLE'
-  AND t.table_name  <> %(vector_table)s
+  AND t.table_name  <> ALL(%(engine_tables)s)
   -- Partitions are storage detail: the parent table is the one to query, and dozens of
   -- near-identical partition documents would drown the real tables in retrieval.
   AND NOT COALESCE(
@@ -72,6 +76,22 @@ WHERE t.table_schema = %(schema)s
           WHERE oid = format('%%I.%%I', t.table_schema, t.table_name)::regclass), false)
 ORDER BY t.table_name, c.ordinal_position
 """
+
+_STATS_SQL = """
+SELECT tablename AS table_name, attname AS column_name,
+       most_common_vals::text::text[] AS vals, most_common_freqs AS freqs
+FROM pg_stats
+WHERE schemaname = %(schema)s
+  AND most_common_vals IS NOT NULL
+  AND cardinality(most_common_vals::text::text[]) <= %(max_values)s
+"""
+
+# Column types that can hold a status / type / flag code.
+_CODE_TYPES = frozenset(
+    {"integer", "smallint", "bigint", "boolean", "text", "character varying", "character", "USER-DEFINED"}
+)
+MAX_HINT_VALUES = 12
+MAX_HINT_LENGTH = 40
 
 _RELATIONSHIPS_SQL = """
 SELECT
@@ -94,9 +114,42 @@ WHERE tc.constraint_type = 'FOREIGN KEY'
 # ── Introspection ─────────────────────────────────────────────────────────────
 
 
+def apply_value_hints(
+    tables: list[TableInfo],
+    stats: Iterable[tuple[str, str, list[str], list[float]]],
+    pii_patterns: Sequence[str],
+) -> None:
+    """Attach the distinct values of code-like columns (from the planner's statistics) to the columns.
+
+    Only a column whose listed values cover (nearly) all rows is described, so the list is complete.
+    Keys, personal-data columns, long values and anything that looks like an address are left out.
+    """
+    by_name = {t.table_name: t for t in tables}
+    protected = protected_column_names(pii_patterns, {t.table_name: [c.name for c in t.columns] for t in tables})
+    for table_name, column_name, vals, freqs in stats:
+        table = by_name.get(table_name)
+        if table is None or column_name.lower() in protected or not vals or len(vals) != len(freqs):
+            continue
+        col = next((c for c in table.columns if c.name == column_name), None)
+        if col is None or col.is_primary_key or col.is_foreign_key or col.data_type not in _CODE_TYPES:
+            continue
+        if sum(freqs) < 0.98 or any(v is None or len(v) > MAX_HINT_LENGTH or "@" in v for v in vals):
+            continue
+        ranked = sorted(zip(vals, freqs, strict=True), key=lambda p: -p[1])
+        col.values = [f"{v} ({round(f * 100)}%)" for v, f in ranked]
+
+
+async def extract_value_hints(
+    pool: AsyncConnectionPool, schema: str
+) -> list[tuple[str, str, list[str], list[float]]]:
+    async with pool.connection() as conn, conn.cursor(row_factory=dict_row) as cur:
+        await cur.execute(_STATS_SQL, {"schema": schema, "max_values": MAX_HINT_VALUES})
+        return [(r["table_name"], r["column_name"], r["vals"], r["freqs"]) for r in await cur.fetchall()]
+
+
 async def extract_tables(pool: AsyncConnectionPool, schema: str) -> list[TableInfo]:
     async with pool.connection() as conn, conn.cursor(row_factory=dict_row) as cur:
-        await cur.execute(_TABLES_SQL, {"schema": schema, "vector_table": VECTOR_TABLE})
+        await cur.execute(_TABLES_SQL, {"schema": schema, "engine_tables": list(ENGINE_TABLES)})
         rows = await cur.fetchall()
 
     tables: dict[str, TableInfo] = {}
@@ -259,6 +312,8 @@ def build_semantic_document(table: TableInfo, graph: Graph) -> str:
         q = _qualifiers(col)
         suffix = f" ({', '.join(q)})" if q else ""
         note = f" -- {col.description.strip()}" if col.description else ""
+        if col.values:
+            note += f"{' ' if note else ' -- '}values: {', '.join(col.values)}"
         lines.append(f"  - {quote_ident(col.name)} ({col.data_type}){suffix}{note}")
 
     edges = graph.get(table.table_name, [])
@@ -318,7 +373,12 @@ class SchemaCatalog:
         schema: str,
         ttl_seconds: int,
         visibility: SchemaVisibility | None = None,
+        *,
+        value_hints: bool = False,
+        pii_patterns: Sequence[str] = (),
     ) -> None:
+        self._value_hints = value_hints
+        self._pii_patterns = tuple(pii_patterns)
         self.visibility = visibility or SchemaVisibility()
         self.schema = schema
         self._pool = pool
@@ -336,11 +396,24 @@ class SchemaCatalog:
 
             log.info("Introspecting PostgreSQL schema '%s'", self._schema)
             tables = await extract_tables(self._pool, self._schema)
+            if self._value_hints:
+                try:
+                    apply_value_hints(
+                        tables, await extract_value_hints(self._pool, self._schema), self._pii_patterns
+                    )
+                except Exception:  # statistics are a bonus: never fail the schema because of them
+                    log.warning("Column value hints unavailable", exc_info=True)
             relationships = await extract_relationships(self._pool, self._schema)
             tables, relationships = self.visibility.apply(tables, relationships)
             self._snapshot = SchemaSnapshot(
                 tables, relationships, build_graph(tables, relationships)
             )
             self._loaded_at = time.monotonic()
-            log.info("Schema snapshot: %d tables, %d FKs", len(tables), len(relationships))
+            secrets_hidden = sum(len(v) for v in self.visibility.resolved_secrets.values())
+            log.info(
+                "Schema snapshot: %d tables, %d FKs, %d secret columns hidden",
+                len(tables),
+                len(relationships),
+                secrets_hidden,
+            )
             return self._snapshot

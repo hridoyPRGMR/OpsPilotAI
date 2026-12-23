@@ -42,6 +42,8 @@ public sealed class GatewayFactory : WebApplicationFactory<Program>
             ["Authentication:ApiKeys:0:ClientId"] = "admin",
             ["Authentication:ApiKeys:0:Key"] = AdminKey,
             ["Authentication:ApiKeys:0:CanViewPii"] = "true",
+            ["Authentication:ApiKeys:0:CanCurate"] = "true",
+            ["Library:Path"] = Path.Combine(Path.GetTempPath(), "opspilot-tests", $"library-{Guid.NewGuid():N}.json"),
             ["Authentication:ApiKeys:1:ClientId"] = "analyst",
             ["Authentication:ApiKeys:1:Key"] = AnalystKey,
             ["Authentication:ApiKeys:1:AllowedTablesCsv"] = "Bookings,Rooms",
@@ -98,13 +100,48 @@ public sealed class FakeEngine : IAiEngineClient
 
     public IReadOnlyList<ConversationTurn>? LastHistory { get; private set; }
 
+    public List<(string Question, string Sql, string? Version)> Examples { get; } = [];
+    public List<(string Term, string Definition)> Terms { get; } = [];
+    public List<string> Checked { get; } = [];
+
+    public Task<EngineCheckResponse> CheckSqlAsync(string sql, ClientProfile profile, CancellationToken ct = default)
+    {
+        Checked.Add(sql);
+        if (sql.Contains("Secrets", StringComparison.OrdinalIgnoreCase))
+            throw new Common.Exceptions.PipelineException(Common.Exceptions.PipelineStage.SqlValidation, "Table 'Secrets' is not available.");
+        if (profile.AllowedTables is not null && sql.Contains("\"Users\"", StringComparison.Ordinal))
+            throw new Common.Exceptions.PipelineException(Common.Exceptions.PipelineStage.SqlValidation, "Table 'Users' is not available to this client.");
+        return Task.FromResult(new EngineCheckResponse(sql, ["Bookings"], []));
+    }
+
+    public Task AddExampleAsync(string question, string sql, string? schemaVersion, CancellationToken ct = default)
+    {
+        Examples.Add((question, sql, schemaVersion));
+        return Task.CompletedTask;
+    }
+
+    public Task PutGlossaryTermAsync(string term, string definition, CancellationToken ct = default)
+    {
+        Terms.Add((term, definition));
+        return Task.CompletedTask;
+    }
+
     public Task<EngineGenerateSqlResponse> GenerateSqlAsync(
-        string question, ClientProfile profile, IReadOnlyList<ConversationTurn>? history, CancellationToken ct = default)
+        string question, ClientProfile profile, IReadOnlyList<ConversationTurn>? history, CancellationToken ct = default, string? failedSql = null, string? failedError = null)
     {
         LastProfile = profile;
         LastHistory = history;
-        return Task.FromResult(new EngineGenerateSqlResponse(Sql, ["Users"], ["Users"], 0.9, false, null, 1, "fake-model", Masked, "v123"));
+        return Task.FromResult(new EngineGenerateSqlResponse(Sql, ["Users"], ["Users"], 0.9, false, null, 1, "fake-model", Masked, "v123", "comparison", history is { Count: > 0 }));
     }
+
+    public Task<IReadOnlyList<string>> SuggestQuestionsAsync(ClientProfile profile, CancellationToken ct = default) =>
+        Task.FromResult<IReadOnlyList<string>>(["How many users do we have?", "Which room is booked most often?"]);
+
+    public Task<EngineHealthReport> QueryPlanAsync(string sql, ClientProfile profile, CancellationToken ct = default) =>
+        Task.FromResult(new EngineHealthReport("This query looks efficient.", [], [new Dictionary<string, object?> { ["step"] = "Index Scan on Users", ["cost"] = 8.3 }]));
+
+    public Task<EngineHealthReport> DatabaseHealthAsync(ClientProfile profile, CancellationToken ct = default, double growthFactor = 1) =>
+        Task.FromResult(new EngineHealthReport("Checked 1 tables: nothing to fix.", [], [new Dictionary<string, object?> { ["table"] = "Users", ["rows"] = 3 }]));
 
     public Task<EnginePromptPreview> PreviewPromptAsync(string question, ClientProfile profile, CancellationToken ct = default) =>
         Task.FromResult(new EnginePromptPreview("system", question, ["Users"]));
@@ -128,6 +165,8 @@ public sealed class FakeExecution : IQueryExecutionService
 {
     public string? LastSql { get; private set; }
     public string? LastRole { get; private set; }
+
+    public void Reset() { LastSql = null; LastRole = null; }
 
     public Task<ExecutionResult> ExecuteAsync(string sql, string? dbRole = null, CancellationToken ct = default)
     {
@@ -295,6 +334,7 @@ public class ApiTests(GatewayFactory factory) : IClassFixture<GatewayFactory>
         var json = JsonDocument.Parse(await res.Content.ReadAsStringAsync()).RootElement;
 
         Assert.Equal("who stayed in room 101?", json.GetProperty("contextQuestion").GetString());
+        Assert.Equal("comparison", json.GetProperty("presentation").GetString());   // the engine's hint reaches the browser
         Assert.Equal("who stayed in room 101?", factory.Engine.LastHistory![0].Question);
         Assert.Equal("v123", json.GetProperty("schemaVersion").GetString());
         Assert.Equal("fake-model", json.GetProperty("model").GetString());

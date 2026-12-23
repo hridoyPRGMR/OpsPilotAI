@@ -25,4 +25,11 @@ public sealed record QueryResponse(
     string? Summary = null,
     string? ContextQuestion = null,
     string? SchemaVersion = null,
-    string? Model = null);
+    string? Model = null,
+    string? Presentation = null,
+    IReadOnlyList<Models.HealthFinding>? Findings = null,
+    bool Truncated = false,
+    long? TotalRows = null,
+    IReadOnlyList<string>? Assumptions = null,
+    string? Refusal = null,
+    bool Ordered = false);

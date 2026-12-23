@@ -14,7 +14,7 @@ namespace OpsPilotAI.Features.Query.Services;
 /// </summary>
 public sealed partial class SqlValidatorService : ISqlValidatorService
 {
-    [GeneratedRegex(@"\bLIMIT\b", RegexOptions.IgnoreCase)]
+    [GeneratedRegex(@"\b(LIMIT|FETCH\s+(FIRST|NEXT))\b", RegexOptions.IgnoreCase)]
     private static partial Regex LimitRegex();
 
     [GeneratedRegex(

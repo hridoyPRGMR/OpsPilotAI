@@ -17,20 +17,33 @@ from openai import AsyncOpenAI
 from psycopg import OperationalError
 from psycopg_pool import AsyncConnectionPool, PoolTimeout
 
+from opspilot_ai_engine.analysis import database_health, explain_query
 from opspilot_ai_engine.config import Settings, get_settings
 from opspilot_ai_engine.contracts import (
+    CheckSqlRequest,
+    CheckSqlResponse,
     ColumnInfo,
     ErrorBody,
+    ExampleItem,
+    ExampleRequest,
     GenerateSqlRequest,
     GenerateSqlResponse,
+    GlossaryRequest,
+    HealthFindingItem,
+    HealthReportResponse,
+    HealthRequest,
     IndexResult,
     PromptPreview,
+    QueryPlanRequest,
     Relationship,
     SchemaMatch,
+    SuggestRequest,
+    SuggestResponse,
     TableInfo,
 )
 from opspilot_ai_engine.errors import EngineError, Stage
 from opspilot_ai_engine.generation import SqlGenerator
+from opspilot_ai_engine.learning import Knowledge, PgKnowledge
 from opspilot_ai_engine.retrieval import Embedder, SchemaRetriever, VectorStore
 from opspilot_ai_engine.schema_catalog import SchemaCatalog
 from opspilot_ai_engine.schema_policy import SchemaNotes, SchemaVisibility, split_csv
@@ -44,6 +57,7 @@ class Engine:
     catalog: SchemaCatalog
     retriever: SchemaRetriever
     generator: SqlGenerator
+    knowledge: Knowledge | None = None
 
 
 def build_engine(settings: Settings, pool: AsyncConnectionPool) -> Engine:
@@ -76,19 +90,29 @@ def build_engine(settings: Settings, pool: AsyncConnectionPool) -> Engine:
         split_csv(settings.allowed_tables),
         split_csv(settings.hidden_columns),
         SchemaNotes.load(settings.schema_notes_file),
+        split_csv(settings.secret_columns),
     )
-    catalog = SchemaCatalog(pool, settings.db_schema, settings.schema_cache_seconds, visibility)
+    catalog = SchemaCatalog(
+        pool,
+        settings.db_schema,
+        settings.schema_cache_seconds,
+        visibility,
+        value_hints=settings.column_value_hints,
+        pii_patterns=split_csv(settings.pii_columns),
+    )
+    embedder = Embedder(
+        embeddings,
+        settings.embedding_model,
+        settings.embedding_dimensions,
+        settings.embedding_batch_size,
+    )
     retriever = SchemaRetriever(
         catalog,
-        Embedder(
-            embeddings,
-            settings.embedding_model,
-            settings.embedding_dimensions,
-            settings.embedding_batch_size,
-        ),
+        embedder,
         VectorStore(pool, settings.embedding_dimensions),
         bridges=settings.retrieval_join_bridges,
     )
+    knowledge = PgKnowledge(pool, embedder, settings.embedding_dimensions)
     generator = SqlGenerator(
         retriever,
         llm,
@@ -103,8 +127,11 @@ def build_engine(settings: Settings, pool: AsyncConnectionPool) -> Engine:
         fallback_model=settings.llm_fallback_model,
         catalog=catalog,
         pii_patterns=split_csv(settings.pii_columns),
+        knowledge=knowledge,
+        examples_per_question=settings.examples_per_question,
+        examples_min_score=settings.examples_min_score,
     )
-    return Engine(pool, catalog, retriever, generator)
+    return Engine(pool, catalog, retriever, generator, knowledge)
 
 
 @asynccontextmanager
@@ -168,6 +195,41 @@ async def generate_sql(body: GenerateSqlRequest, engine: EngineDep) -> GenerateS
         allowed_tables=body.allowed_tables,
         mask_pii=body.mask_pii,
         history=body.history or (),
+        failed_sql=body.failed_sql,
+        failed_error=body.failed_error,
+    )
+
+
+@v1.post("/schema/suggest", response_model=SuggestResponse, responses=_errors)
+async def suggest(body: SuggestRequest, engine: EngineDep) -> SuggestResponse:
+    """Starter questions written by the model from the schema alone (never data), cached per schema version."""
+    return SuggestResponse(questions=await engine.generator.suggest_questions(body.allowed_tables))
+
+
+@v1.post("/analysis/db-health", response_model=HealthReportResponse, responses=_errors)
+async def db_health(body: HealthRequest, engine: EngineDep) -> HealthReportResponse:
+    """Index, scan and dead-row analysis of the caller's tables, from PostgreSQL's own statistics (no model)."""
+    visible = await engine.generator.visible_tables(body.allowed_tables)
+    report = await database_health(engine.pool, get_settings().db_schema, visible, body.growth_factor)
+    return HealthReportResponse(
+        summary=report.summary,
+        findings=[HealthFindingItem(**f.__dict__) for f in report.findings],
+        tables=report.tables,
+    )
+
+
+@v1.post("/analysis/query-plan", response_model=HealthReportResponse, responses=_errors)
+async def query_plan(body: QueryPlanRequest, engine: EngineDep) -> HealthReportResponse:
+    """How a given query will run: the SQL passes the same guard as everything else, then is only EXPLAINed."""
+    guarded = await engine.generator.check(
+        body.sql, allowed_tables=body.allowed_tables, mask_pii=body.mask_pii
+    )
+    visible = await engine.generator.visible_tables(body.allowed_tables)
+    report = await explain_query(engine.pool, get_settings().db_schema, guarded.sql, visible)
+    return HealthReportResponse(
+        summary=report.summary,
+        findings=[HealthFindingItem(**f.__dict__) for f in report.findings],
+        tables=report.tables,
     )
 
 
@@ -180,6 +242,65 @@ async def preview_prompt(body: GenerateSqlRequest, engine: EngineDep) -> PromptP
         mask_pii=body.mask_pii,
         history=body.history or (),
     )
+
+
+@v1.post("/sql/check", response_model=CheckSqlResponse, responses=_errors)
+async def check_sql(body: CheckSqlRequest, engine: EngineDep) -> CheckSqlResponse:
+    """Apply the same guard to SQL that did not come from the model (saved questions)."""
+    guarded = await engine.generator.check(
+        body.sql, allowed_tables=body.allowed_tables, mask_pii=body.mask_pii
+    )
+    return CheckSqlResponse(
+        sql=guarded.sql,
+        tables_used=list(guarded.relations),
+        masked_columns=list(guarded.masked_columns),
+    )
+
+
+def _knowledge(engine: Engine) -> Knowledge:
+    if engine.knowledge is None:
+        raise EngineError(Stage.PROMPT_BUILDING, "Learning is not enabled.", 503)
+    return engine.knowledge
+
+
+@v1.post("/examples", response_model=ExampleItem, responses=_errors)
+async def add_example(body: ExampleRequest, engine: EngineDep) -> ExampleItem:
+    """Store a confirmed question -> SQL pair. The SQL must pass the guard for an unrestricted caller."""
+    guarded = await engine.generator.check(body.sql)
+    example_id = await _knowledge(engine).add_example(
+        body.question, guarded.sql, body.schema_version
+    )
+    return ExampleItem(id=example_id, question=body.question, sql=guarded.sql)
+
+
+@v1.get("/examples", response_model=list[ExampleItem])
+async def list_examples(
+    engine: EngineDep, limit: Annotated[int, Query(ge=1, le=500)] = 100
+) -> list[ExampleItem]:
+    items = await _knowledge(engine).list_examples(limit)
+    return [ExampleItem(id=e.id, question=e.question, sql=e.sql) for e in items]
+
+
+@v1.delete("/examples/{example_id}", status_code=204)
+async def delete_example(example_id: int, engine: EngineDep) -> None:
+    if not await _knowledge(engine).delete_example(example_id):
+        raise HTTPException(status_code=404, detail="No such example.")
+
+
+@v1.put("/glossary", status_code=204)
+async def put_term(body: GlossaryRequest, engine: EngineDep) -> None:
+    await _knowledge(engine).put_term(body.term, body.definition)
+
+
+@v1.get("/glossary", response_model=dict[str, str])
+async def list_terms(engine: EngineDep) -> dict[str, str]:
+    return await _knowledge(engine).list_terms()
+
+
+@v1.delete("/glossary/{term}", status_code=204)
+async def delete_term(term: str, engine: EngineDep) -> None:
+    if not await _knowledge(engine).delete_term(term):
+        raise HTTPException(status_code=404, detail="No such term.")
 
 
 @v1.post("/schema/index", response_model=IndexResult, responses=_errors)

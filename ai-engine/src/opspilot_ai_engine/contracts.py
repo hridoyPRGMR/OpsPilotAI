@@ -5,7 +5,7 @@
 * ``SqlDraft`` is the structured output the LLM must produce (snake_case, validated).
 """
 
-from typing import Self
+from typing import Any, Self
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from pydantic.alias_generators import to_camel
@@ -34,6 +34,8 @@ class ColumnInfo(ApiModel):
     is_primary_key: bool = False
     is_foreign_key: bool = False
     description: str | None = None
+    # The few distinct values of a code-like column with their share ("0 (33%)"), from the planner statistics.
+    values: list[str] = Field(default_factory=list)
 
 
 class Relationship(ApiModel):
@@ -97,6 +99,39 @@ class GenerateSqlRequest(ApiModel):
     mask_pii: bool = False
     # Earlier turns, oldest first, so a follow-up such as "and their email?" can be resolved.
     history: list[HistoryTurn] | None = Field(default=None, max_length=MAX_HISTORY_TURNS)
+    # The database rejected the SQL written for this question (unknown column, wrong type, ...): the model
+    # sees that SQL and the database's message once and writes a corrected query. Never row data.
+    failed_sql: str | None = Field(default=None, max_length=4000)
+    failed_error: str | None = Field(default=None, max_length=500)
+
+
+class CheckSqlRequest(ApiModel):
+    sql: str = Field(min_length=1, max_length=20000)
+    allowed_tables: list[str] | None = None
+    mask_pii: bool = False
+
+
+class CheckSqlResponse(ApiModel):
+    sql: str
+    tables_used: list[str]
+    masked_columns: list[str] = Field(default_factory=list)
+
+
+class ExampleRequest(ApiModel):
+    question: str = Field(min_length=3, max_length=2000)
+    sql: str = Field(min_length=1, max_length=20000)
+    schema_version: str | None = Field(default=None, max_length=64)
+
+
+class ExampleItem(ApiModel):
+    id: int
+    question: str
+    sql: str
+
+
+class GlossaryRequest(ApiModel):
+    term: str = Field(min_length=2, max_length=80)
+    definition: str = Field(min_length=3, max_length=500)
 
 
 class GenerateSqlResponse(ApiModel):
@@ -111,6 +146,54 @@ class GenerateSqlResponse(ApiModel):
     masked_columns: list[str] = Field(default_factory=list)
     # Fingerprint of the schema the answer was written against (for feedback and audits).
     schema_version: str | None = None
+    # How the answer reads best, judged from the question alone (never from data): see PRESENTATIONS.
+    presentation: str = "auto"
+    # True when the earlier turns of the conversation were actually used for this question.
+    used_history: bool = False
+    # "data" (answer with SQL) or "database" (the question is about the database itself: run the health analysis).
+    intent: str = "data"
+    # The SQL has an ORDER BY: when the result is cut off, what is shown are its top rows.
+    ordered: bool = False
+    # For a database question about growth ("ready for 10x more bookings?"): the factor asked about, else 1.
+    growth_factor: float = 1.0
+    # What the model had to decide on its own (which column "cancelled" means, which date, ...): shown with the answer.
+    assumptions: list[str] = Field(default_factory=list)
+    # Set when the request is refused (it asks to change data, to reveal secrets, ...): a refusal is not a question.
+    refusal_reason: str | None = None
+
+
+class HealthRequest(ApiModel):
+    allowed_tables: list[str] | None = None
+    # "Ready for N times more data?": project sizes and rows by this factor (1 = today's state only).
+    growth_factor: float = Field(default=1.0, ge=1.0, le=1000.0)
+
+
+class SuggestRequest(ApiModel):
+    allowed_tables: list[str] | None = None
+
+
+class SuggestResponse(ApiModel):
+    questions: list[str]
+
+
+class QueryPlanRequest(ApiModel):
+    sql: str = Field(min_length=1, max_length=20_000)
+    allowed_tables: list[str] | None = None
+    mask_pii: bool = False
+
+
+class HealthFindingItem(ApiModel):
+    severity: str
+    table: str | None = None
+    title: str
+    detail: str
+    suggestion: str | None = None
+
+
+class HealthReportResponse(ApiModel):
+    summary: str
+    findings: list[HealthFindingItem]
+    tables: list[dict[str, Any]]
 
 
 class PromptPreview(ApiModel):
@@ -127,6 +210,11 @@ class ErrorBody(ApiModel):
 # ── LLM structured output ─────────────────────────────────────────────────────
 
 
+# What the reader wants to see, as the model judges it from the question: a trend over time, categories
+# side by side, parts of a whole, a top-N ranking, or a plain list. "auto" lets the data's shape decide.
+PRESENTATIONS = ("auto", "trend", "comparison", "share", "ranking", "table")
+
+
 class SqlDraft(BaseModel):
     """What the LLM must return. Validation failures are fed back to the model as a retry."""
 
@@ -135,6 +223,43 @@ class SqlDraft(BaseModel):
     confidence_score: float = Field(ge=0.0, le=1.0)
     clarification_needed: bool = False
     clarification_question: str | None = None
+    presentation: str = "auto"
+    intent: str = "data"
+    assumptions: list[str] = Field(default_factory=list)
+    refusal_reason: str | None = None
+    growth_factor: float = 1.0
+
+    @field_validator("growth_factor", mode="before")
+    @classmethod
+    def sane_growth(cls, raw: object) -> float:
+        try:
+            return min(max(float(raw), 1.0), 1000.0)  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            return 1.0
+
+    @field_validator("assumptions", mode="before")
+    @classmethod
+    def tidy_assumptions(cls, raw: object) -> list[str]:
+        items = raw if isinstance(raw, list) else []
+        return [s.strip()[:240] for s in items if isinstance(s, str) and s.strip()][:4]
+
+    @field_validator("refusal_reason", mode="before")
+    @classmethod
+    def empty_refusal_is_none(cls, raw: str | None) -> str | None:
+        return (raw.strip() or None) if isinstance(raw, str) else raw
+
+    @field_validator("intent", mode="before")
+    @classmethod
+    def known_intent(cls, raw: str | None) -> str:
+        value = str(raw or "").strip().lower()
+        return value if value in ("database", "performance") else "data"
+
+    @field_validator("presentation", mode="before")
+    @classmethod
+    def known_presentation(cls, raw: str | None) -> str:
+        # A hint, never a reason to reject an otherwise good answer.
+        value = str(raw or "auto").strip().lower()
+        return value if value in PRESENTATIONS else "auto"
 
     @field_validator("sql_query", mode="before")
     @classmethod
@@ -148,6 +273,20 @@ class SqlDraft(BaseModel):
 
     @model_validator(mode="after")
     def check_consistency(self) -> Self:
+        if self.refusal_reason:
+            self.sql_query = ""
+            self.clarification_needed = False
+            self.intent = "data"
+            return self
+        if self.intent == "database":
+            # About the database itself: no SQL to check, the engine runs its own analysis.
+            self.sql_query = ""
+            return self
+        if self.intent == "performance":
+            # About the speed of a search. The SQL is only used to read its plan, and only when the user described
+            # a search that has not been run yet (otherwise the gateway uses the latest query of the conversation).
+            self.sql_query = assert_read_only(self.sql_query) if self.sql_query.strip() else ""
+            return self
         if self.clarification_needed:
             if not (self.clarification_question or "").strip():
                 raise ValueError(
@@ -178,6 +317,11 @@ SQL_DRAFT_JSON_SCHEMA: dict = {
         # Plain string ("" = none) rather than a ["string", "null"] union: unions are not
         # supported by every structured-output backend (e.g. Gemini's OpenAI-compatible API).
         "clarification_question": {"type": "string"},
+        "presentation": {"type": "string", "enum": list(PRESENTATIONS)},
+        "intent": {"type": "string", "enum": ["data", "database", "performance"]},
+        "assumptions": {"type": "array", "items": {"type": "string"}},
+        "refusal_reason": {"type": "string"},
+        "growth_factor": {"type": "number"},
     },
     "required": [
         "sql_query",
@@ -185,6 +329,11 @@ SQL_DRAFT_JSON_SCHEMA: dict = {
         "confidence_score",
         "clarification_needed",
         "clarification_question",
+        "presentation",
+        "intent",
+        "assumptions",
+        "refusal_reason",
+        "growth_factor",
     ],
     "additionalProperties": False,
 }

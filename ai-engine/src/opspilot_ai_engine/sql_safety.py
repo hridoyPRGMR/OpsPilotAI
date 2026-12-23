@@ -523,6 +523,14 @@ def assert_read_only(sql: str) -> str:
     return cleaned
 
 
+def is_ordered(sql: str) -> bool:
+    """True when the outermost query has an ORDER BY, so a cut-off result holds its top rows, not arbitrary ones."""
+    try:
+        return bool(_parse(sql.strip().rstrip(";").strip()).stmt.sortClause)
+    except UnsafeSqlError:
+        return False
+
+
 def enforce(sql: str, policy: SqlPolicy) -> GuardResult:
     """Run every check and apply the policy. May return rewritten SQL (masked columns)."""
     cleaned = sql.strip().rstrip(";").strip()

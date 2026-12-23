@@ -1,6 +1,9 @@
 """Prompt construction + LLM orchestration for text-to-SQL."""
 
+import json
 import logging
+import re
+from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any
@@ -25,9 +28,17 @@ from opspilot_ai_engine.contracts import (
     SqlDraft,
 )
 from opspilot_ai_engine.errors import EngineError, Stage
+from opspilot_ai_engine.learning import Example, Knowledge, matching_terms
 from opspilot_ai_engine.retrieval import SchemaRetriever
 from opspilot_ai_engine.schema_catalog import SchemaCatalog
-from opspilot_ai_engine.sql_safety import SqlPolicy, enforce, protected_column_names
+from opspilot_ai_engine.sql_safety import (
+    GuardResult,
+    SqlPolicy,
+    UnsafeSqlError,
+    enforce,
+    is_ordered,
+    protected_column_names,
+)
 
 log = logging.getLogger(__name__)
 
@@ -35,15 +46,27 @@ _SYSTEM_TEMPLATE = """You are an expert PostgreSQL engineer who translates quest
 
 RULES (strictly enforced):
 1. Produce ONE read-only query that starts with SELECT or WITH. Never use INSERT, UPDATE, DELETE, MERGE, DROP, ALTER, TRUNCATE, CREATE, GRANT, REVOKE, COPY, CALL, DO or SET.
-2. ALWAYS include a LIMIT clause of at most {max_rows} rows.
+2. Do NOT add a LIMIT on your own: the system caps and counts the rows itself, so a LIMIT you add would hide that more rows exist. Use LIMIT only when the user asks for a specific number ("top 10", "the 5 latest"). For "which X has the most / least / highest / lowest" use ORDER BY ... FETCH FIRST 1 ROWS WITH TIES so that tied items are all returned. For any grouped result (GROUP BY) add ORDER BY the measure descending (or the time column ascending for a time series), so that if the result is cut off it shows the most important rows and not an arbitrary few.
 3. Use ONLY the tables and columns listed in the schema below. Do not invent names.
 4. Write sql_query on a single line: no markdown, no code fences, no comments, no newlines.
 5. Use standard PostgreSQL syntax. Copy table and column names EXACTLY as written in the schema, including the double quotes: a name shown as "Bookings" must be written "Bookings" (unquoted, Postgres lowercases it and the query fails).
 6. tables_used must list every table referenced by the query.
 7. confidence_score is your confidence (0.0-1.0) that the query answers the question correctly.
 8. If the question is ambiguous or the schema lacks the needed data, set confidence_score below {min_conf:.2f}, set clarification_needed to true, put a short question for the user in clarification_question, and leave sql_query empty. Otherwise set clarification_question to an empty string.
+9. intent is "data" for questions about the information stored in the tables. It is "database" when the user asks you to analyse the database ITSELF in general (health, indexes, storage, "optimize the database"). It is "performance" when the user asks whether the query or search they JUST ran is fast, slow or optimized (it refers to the latest SQL in the conversation). For "database" leave sql_query empty, set clarification_needed to false and tables_used to an empty list: a fixed analysis is run for you; set growth_factor to N when the user asks whether the database is ready for N times more data or traffic ("10x more bookings" = 10), otherwise 1. For "performance": if the user DESCRIBES a search or lookup ("if I search users by room, is it optimized?", "is filtering bookings by city fast?"), write that search as sql_query and fill tables_used, so its plan can be read, even when earlier queries exist in the conversation. If the user only refers to the query just run ("is this search optimized?", "is that fast?"), leave sql_query empty: the latest query of the conversation is checked. Never ask for clarification just because no query was run yet.
+10. Words like revenue, sales, income, spend or total mean money columns (amount, price, total, fee, cost). Never sum, average or subtract date or time columns unless the user explicitly asks for durations, and never use a rating, score or id as the measure of "how much".
 
-Respond with a JSON object containing: sql_query, tables_used, confidence_score, clarification_needed, clarification_question.
+11. presentation says how the answer reads best, judged ONLY from the question (you never see the data): "trend" for change over time, "comparison" for categories side by side, "share" for parts of a whole, "ranking" for top or bottom N, "table" only when the user wants a list of individual records or details, otherwise "auto". Reports, summaries and anything grouped "by" something are visual: pick trend, comparison or share, never "table".
+
+12. When the question asks WHICH users, customers, rooms or other things did or have something, return each one once: use DISTINCT or EXISTS, never a join that repeats the same entity once per related row.
+
+13. assumptions lists, in plain words, every choice you made that the user did not state and that changes the numbers: which column you took for a word ("cancelled" = Status 2 is a guess when the column is a bare integer), which date you filtered or grouped on, what you counted as revenue. At most 4 short items; an empty list when nothing was guessed. If the guess could make the answer wrong and the schema gives no hint, ask (rule 8) instead.
+
+14. refusal_reason is a short sentence when the request asks to change, delete or create data, to reveal passwords, tokens or other secrets, or is otherwise something you must not do. Then leave sql_query empty and set clarification_needed to false. Otherwise it is an empty string. A refusal is not a question: never use clarification for it.
+
+15. For "per month", "over time", "last N months", "this year" and similar, group and filter on the date the business event happened (check-in, order date, payment date, start date), NOT on a bookkeeping column such as CreatedAt or UpdatedAt, unless the user asks about when records were created. Say which date column you used in assumptions.
+
+Respond with a JSON object containing: sql_query, tables_used, confidence_score, clarification_needed, clarification_question, presentation, intent, assumptions, refusal_reason, growth_factor.
 
 ### SCHEMA ###
 {schema}{extras}"""
@@ -65,8 +88,24 @@ _HISTORY_BLOCK = """
 ### CONVERSATION SO FAR (oldest first) ###
 The new question may refer to these ("their", "that", "and for last month?"). Resolve such
 references from here, keep the same filters unless the user changes them, and still follow every rule.
-If the reference is unclear, ask for clarification instead of guessing.
+Words like "same", "it", "that", "those" or "also" refer to the MOST RECENT turn (the last one listed): rewrite
+its SQL with the requested change. Ask for clarification only when even the most recent turn cannot be the
+reference.
 {turns}"""
+
+
+_EXAMPLES_BLOCK = """
+
+### VERIFIED EXAMPLES ###
+Users confirmed these answers were correct. When the new question is similar, follow their joins and filters.
+{examples}"""
+
+
+def format_examples(examples: Sequence[Example]) -> str:
+    return "\n".join(
+        f"Question: {' '.join(e.question.split())}\nSQL: {' '.join(e.sql.split())}"
+        for e in examples
+    )
 
 
 def format_history(history: Sequence[HistoryTurn]) -> str:
@@ -76,6 +115,22 @@ def format_history(history: Sequence[HistoryTurn]) -> str:
         if turn.sql:
             lines.append(f"   SQL: {' '.join(turn.sql.split())}")
     return "\n".join(lines)
+
+
+# Words that point back at an earlier answer ("their", "that", "the same", "instead"), anywhere in the question...
+_REFERENCES = re.compile(
+    r"\b(it|its|they|them|their|theirs|that|those|these|same|again|instead|previous|above|earlier|also|too|as well|else|"
+    r"this (search|query|report|result|one|data)|optimi[sz]ed?|faster|slow|speed)\b",
+    re.IGNORECASE,
+)
+# ...and openers that continue a thought ("and for last month?", "what about 2026", "only the paid ones").
+_OPENERS = re.compile(r"^\s*(and|but|also|now|then|only|just|what about|how about|sort|filter|group|break|show them)\b", re.IGNORECASE)
+
+
+def depends_on_history(question: str) -> bool:
+    """A question that stands on its own is answered on its own; mixing in an unrelated earlier one misleads
+    both the table search and the model. Very short, reference-like or continuing questions are follow-ups."""
+    return len(question.split()) <= 3 or bool(_REFERENCES.search(question) or _OPENERS.search(question))
 
 
 def retrieval_query(question: str, history: Sequence[HistoryTurn]) -> str:
@@ -91,6 +146,7 @@ def build_messages(
     glossary: str = "",
     protected: Sequence[str] = (),
     history: Sequence[HistoryTurn] = (),
+    examples: Sequence[Example] = (),
 ) -> list[dict[str, str]]:
     schema = "\n\n".join(m.schema_text for m in matches)
     extras = ""
@@ -98,6 +154,8 @@ def build_messages(
         extras += _GLOSSARY_BLOCK.format(glossary=glossary.strip())
     if protected:
         extras += _PROTECTED_BLOCK.format(columns=", ".join(sorted(protected)))
+    if examples:
+        extras += _EXAMPLES_BLOCK.format(examples=format_examples(examples))
     if history:
         extras += _HISTORY_BLOCK.format(turns=format_history(history))
     system = _SYSTEM_TEMPLATE.format(
@@ -152,8 +210,14 @@ class SqlGenerator:
         fallback_model: str | None = None,
         catalog: SchemaCatalog | None = None,
         pii_patterns: Sequence[str] = (),
+        knowledge: Knowledge | None = None,
+        examples_per_question: int = 2,
+        examples_min_score: float = 0.75,
     ) -> None:
         self._retriever = retriever
+        self._knowledge = knowledge
+        self._examples_per_question = examples_per_question
+        self._examples_min_score = examples_min_score
         # With a catalog, every answer is checked against the tables the caller may see and
         # protected columns are masked. Without one only the structural read-only check runs.
         self._catalog = catalog
@@ -173,6 +237,7 @@ class SqlGenerator:
         if fallback_llm is not None and fallback_model:
             self._endpoints.append(LlmEndpoint(fallback_llm, fallback_model))
         self._max_rows = max_rows
+        self._suggestions: dict[tuple, list[str]] = {}
         self._default_top_k = default_top_k
 
     async def _visible_tables(self, allowed: list[str] | None) -> frozenset[str] | None:
@@ -201,31 +266,94 @@ class SqlGenerator:
             )
         return matches
 
+    async def _policy_for(
+        self, table_names: Sequence[str], mask_pii: bool
+    ) -> tuple[SqlPolicy, list[str]]:
+        """The SQL policy over exactly these tables, and the protected column names."""
+        assert self._catalog is not None
+        snapshot = await self._catalog.snapshot()
+        by_name = {t.table_name: t for t in snapshot.tables}
+        shown = {
+            name: tuple(c.name for c in by_name[name].columns)
+            for name in table_names
+            if name in by_name
+        }
+        everything = {t.table_name: [c.name for c in t.columns] for t in snapshot.tables}
+        protected = (
+            protected_column_names(self._pii_patterns, everything) if mask_pii else frozenset()
+        )
+        policy = SqlPolicy(
+            tables=shown,
+            schema=self._catalog.schema,
+            protected=protected,
+            hidden=self._catalog.visibility.hidden_for(shown),
+        )
+        return policy, sorted(protected)
+
     async def _policy(
         self, matches: list[SchemaMatch], mask_pii: bool
     ) -> tuple[SqlPolicy | None, str, list[str]]:
         """The SQL policy for these matches, the glossary text, and the protected column names."""
         if self._catalog is None:
             return None, "", []
-        snapshot = await self._catalog.snapshot()
-        by_name = {t.table_name: t for t in snapshot.tables}
-        shown = {
-            m.table_name: tuple(c.name for c in by_name[m.table_name].columns)
-            for m in matches
-            if m.table_name in by_name
-        }
-        everything = {t.table_name: [c.name for c in t.columns] for t in snapshot.tables}
-        protected = (
-            protected_column_names(self._pii_patterns, everything) if mask_pii else frozenset()
-        )
-        visibility = self._catalog.visibility
-        policy = SqlPolicy(
-            tables=shown,
-            schema=self._catalog.schema,
-            protected=protected,
-            hidden=visibility.hidden_for(shown),
-        )
-        return policy, visibility.notes.glossary_text(), sorted(protected)
+        policy, protected = await self._policy_for([m.table_name for m in matches], mask_pii)
+        return policy, self._catalog.visibility.notes.glossary_text(), protected
+
+    async def check(
+        self, sql: str, *, allowed_tables: list[str] | None = None, mask_pii: bool = False
+    ) -> GuardResult:
+        """Run SQL that did not come from the model (a saved question) through the same guard."""
+        if self._catalog is None:
+            from opspilot_ai_engine.sql_safety import assert_read_only
+
+            try:
+                assert_read_only(sql)
+            except UnsafeSqlError as exc:
+                raise EngineError(Stage.SQL_VALIDATION, str(exc)) from exc
+            return GuardResult(sql=sql.strip().rstrip(";"), relations=(), masked_columns=())
+        visible = await self._visible_tables(allowed_tables)
+        if not visible:
+            raise EngineError(
+                Stage.SCHEMA_RETRIEVAL, "No tables are available to this API client.", 403
+            )
+        policy, _ = await self._policy_for(sorted(visible), mask_pii)
+        try:
+            return enforce(sql, policy)
+        except UnsafeSqlError as exc:
+            raise EngineError(Stage.SQL_VALIDATION, str(exc)) from exc
+
+    async def _learned(
+        self,
+        question: str,
+        history: Sequence[HistoryTurn],
+        visible: frozenset[str] | None,
+        mask_pii: bool,
+    ) -> tuple[list[Example], str]:
+        """Verified examples this caller may see, and learned definitions that match the question."""
+        if self._knowledge is None:
+            return [], ""
+        text = retrieval_query(question, history)
+        examples: list[Example] = []
+        if self._examples_per_question and self._catalog is not None and visible:
+            candidates = await self._knowledge.similar(
+                text, self._examples_per_question * 3, self._examples_min_score
+            )
+            if candidates:
+                policy, _ = await self._policy_for(sorted(visible), mask_pii)
+                for candidate in candidates:
+                    try:
+                        enforce(candidate.sql, policy)  # only what this caller may query
+                    except UnsafeSqlError:
+                        continue
+                    examples.append(candidate)
+                    if len(examples) == self._examples_per_question:
+                        break
+        terms = matching_terms(await self._knowledge.list_terms(), text)
+        glossary = "\n".join(f"- {term}: {meaning}" for term, meaning in terms.items())
+        return examples, glossary
+
+    async def visible_tables(self, allowed_tables: list[str] | None) -> frozenset[str] | None:
+        return await self._visible_tables(allowed_tables)
 
     async def preview(
         self,
@@ -236,16 +364,19 @@ class SqlGenerator:
         mask_pii: bool = False,
         history: Sequence[HistoryTurn] = (),
     ) -> PromptPreview:
+        history = history if depends_on_history(question) else ()
         tables = await self._visible_tables(allowed_tables)
         matches = await self._relevant_schema(retrieval_query(question, history), top_k, tables)
         _, glossary, protected = await self._policy(matches, mask_pii)
+        examples, learned = await self._learned(question, history, tables, mask_pii)
         system, user = build_messages(
             question,
             matches,
             self._max_rows,
-            glossary=glossary,
+            glossary="\n".join(part for part in (glossary, learned) if part),
             protected=protected,
             history=history,
+            examples=examples,
         )
         return PromptPreview(
             system_prompt=system["content"],
@@ -253,7 +384,13 @@ class SqlGenerator:
             relevant_tables=[m.table_name for m in matches],
         )
 
-    async def _call(self, endpoint: LlmEndpoint, messages: list[dict[str, str]]) -> str:
+    async def _call(
+        self,
+        endpoint: LlmEndpoint,
+        messages: list[dict[str, str]],
+        schema: dict | None = None,
+        schema_name: str = "sql_draft",
+    ) -> str:
         try:
             completion = await endpoint.client.chat.completions.create(
                 model=endpoint.model,
@@ -263,9 +400,9 @@ class SqlGenerator:
                 response_format={
                     "type": "json_schema",
                     "json_schema": {
-                        "name": "sql_draft",
+                        "name": schema_name,
                         "strict": True,
-                        "schema": SQL_DRAFT_JSON_SCHEMA,
+                        "schema": schema or SQL_DRAFT_JSON_SCHEMA,
                     },
                 },
                 **endpoint.extra,  # type: ignore[arg-type]
@@ -289,7 +426,11 @@ class SqlGenerator:
         return choice.message.content or ""
 
     async def _complete(
-        self, messages: list[dict[str, str]], start: int = 0
+        self,
+        messages: list[dict[str, str]],
+        start: int = 0,
+        schema: dict | None = None,
+        schema_name: str = "sql_draft",
     ) -> tuple[str, str, int]:
         """Ask the first usable model, falling back to the next only if it is unavailable.
 
@@ -299,7 +440,7 @@ class SqlGenerator:
         for index in range(start, len(self._endpoints)):
             endpoint = self._endpoints[index]
             try:
-                return await self._call(endpoint, messages), endpoint.model, index
+                return await self._call(endpoint, messages, schema, schema_name), endpoint.model, index
             except _ModelUnavailable as unavailable:
                 if index == len(self._endpoints) - 1:
                     raise unavailable.error from unavailable
@@ -310,6 +451,47 @@ class SqlGenerator:
                 )
         raise AssertionError("unreachable: at least one endpoint is always configured")
 
+    async def suggest_questions(self, allowed_tables: list[str] | None, count: int = 6) -> list[str]:
+        """Starter questions for the chat's first screen, written by the model from the SCHEMA only (never data).
+
+        Cached per schema version and table list, so the model is asked once, not on every page load.
+        """
+        tables = await self._visible_tables(allowed_tables)
+        snapshot = await self._catalog.snapshot() if self._catalog is not None else None
+        if snapshot is None or not tables:
+            return []
+        key = (snapshot.version, tables)
+        if key in self._suggestions:
+            return self._suggestions[key]
+        links = Counter(r.from_table for r in snapshot.relationships) + Counter(r.to_table for r in snapshot.relationships)
+        chosen = sorted((t for t in snapshot.tables if t.table_name in tables), key=lambda t: -links[t.table_name])[:8]
+        docs = "\n\n".join(snapshot.documents()[t.table_name] for t in chosen)
+        messages = [
+            {
+                "role": "system",
+                "content": "You write example questions for a chat that answers questions about a company's database. "
+                f"Write {count} different questions a manager (not an engineer) would really ask about the data described "
+                "below. Mix: a total or count, a ranking (top N), a trend over time, a comparison between groups, and one "
+                "that combines two tables. Use plain business words, never table or column names in quotes, at most 80 "
+                'characters each, no numbering. Reply as JSON: {"questions": ["...", ...]}.\n\n### SCHEMA ###\n' + docs,
+            },
+            {"role": "user", "content": "Write the questions."},
+        ]
+        schema = {
+            "type": "object",
+            "properties": {"questions": {"type": "array", "items": {"type": "string"}}},
+            "required": ["questions"],
+            "additionalProperties": False,
+        }
+        try:
+            content, _, _ = await self._complete(messages, 0, schema, "starter_questions")
+            raw = json.loads(content).get("questions", [])
+        except (EngineError, ValueError, AttributeError):
+            return []  # suggestions are a nicety: never fail the page because of them
+        questions = [" ".join(q.split())[:100] for q in raw if isinstance(q, str) and 8 <= len(q.strip())][:count]
+        self._suggestions[key] = questions
+        return questions
+
     async def generate(
         self,
         question: str,
@@ -318,19 +500,36 @@ class SqlGenerator:
         allowed_tables: list[str] | None = None,
         mask_pii: bool = False,
         history: Sequence[HistoryTurn] = (),
+        failed_sql: str | None = None,
+        failed_error: str | None = None,
     ) -> GenerateSqlResponse:
+        history = history if depends_on_history(question) else ()
         tables = await self._visible_tables(allowed_tables)
         matches = await self._relevant_schema(retrieval_query(question, history), top_k, tables)
         policy, glossary, protected = await self._policy(matches, mask_pii)
+        examples, learned = await self._learned(question, history, tables, mask_pii)
         known_tables = {m.table_name.lower(): m.table_name for m in matches}
         messages = build_messages(
             question,
             matches,
             self._max_rows,
-            glossary=glossary,
+            glossary="\n".join(part for part in (glossary, learned) if part),
             protected=protected,
             history=history,
+            examples=examples,
         )
+        if failed_sql and failed_error:
+            # The database rejected an earlier attempt: show the model that SQL and the message, once.
+            messages = [
+                *messages,
+                {"role": "assistant", "content": json.dumps({"sql_query": failed_sql})},
+                {
+                    "role": "user",
+                    "content": f"The database rejected that query: {failed_error} Write a corrected query "
+                    "using the exact table and column names (and letter case) from the schema above. "
+                    "Return the full JSON object.",
+                },
+            ]
         last_error = "no attempts made"
         endpoint_index = 0
         used_model = self._model
@@ -340,12 +539,18 @@ class SqlGenerator:
             try:
                 draft = SqlDraft.model_validate_json(content)
                 unknown = [t for t in draft.tables_used if t.lower() not in known_tables]
-                if unknown and not draft.clarification_needed:
+                refused = bool(draft.refusal_reason)
+                if unknown and not draft.clarification_needed and draft.intent == "data" and not refused:
                     raise ValueError(
                         f"tables_used references tables not in the schema: {', '.join(unknown)}."
                     )
                 guarded = None
-                if policy is not None and not draft.clarification_needed:
+                if (
+                    policy is not None
+                    and not draft.clarification_needed
+                    and not refused
+                    and (draft.intent == "data" or (draft.intent == "performance" and draft.sql_query))
+                ):
                     guarded = enforce(draft.sql_query, policy)  # UnsafeSqlError -> retry feedback
             except (ValidationError, ValueError) as err:
                 last_error = (
@@ -372,7 +577,7 @@ class SqlGenerator:
             )
             return GenerateSqlResponse(
                 sql=None
-                if draft.clarification_needed
+                if draft.clarification_needed or draft.intent == "database" or not draft.sql_query
                 else (guarded.sql if guarded else draft.sql_query),
                 # With a policy the parser's list of tables is the truth; otherwise the model's.
                 tables_used=list(guarded.relations)
@@ -386,6 +591,13 @@ class SqlGenerator:
                 attempts=attempt,
                 model=used_model,
                 schema_version=(await self._catalog.snapshot()).version if self._catalog else None,
+                presentation=draft.presentation,
+                used_history=bool(history),
+                intent=draft.intent,
+                assumptions=draft.assumptions,
+                refusal_reason=draft.refusal_reason,
+                ordered=is_ordered(guarded.sql if guarded else draft.sql_query) if draft.sql_query else False,
+                growth_factor=draft.growth_factor,
             )
 
         raise EngineError(

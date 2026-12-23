@@ -50,6 +50,19 @@ public sealed class QueryExecutionService(
         ex.SqlState.StartsWith("22", StringComparison.Ordinal) ||
         ex.SqlState is PostgresErrorCodes.ReadOnlySqlTransaction or PostgresErrorCodes.QueryCanceled;
 
+    /// <summary>
+    /// A PostgreSQL interval arrives as a TimeSpan and would be shown as "550726.00:00:00". It is turned into a number of
+    /// days, which is also what a price multiplied by a stay (interval) means, so it can be charted and summed.
+    /// </summary>
+    private static object NormalizeValues(object row)
+    {
+        if (row is not IDictionary<string, object?> values) return row;
+        foreach (var key in values.Keys.ToList())
+            if (values[key] is TimeSpan span)
+                values[key] = Math.Round((decimal)span.TotalDays, 2);
+        return row;
+    }
+
     private async Task<ExecutionResult> ExecuteReadOnlyAsync(string sql, string? dbRole, CancellationToken cancellationToken)
     {
         var start = Stopwatch.GetTimestamp();
@@ -90,7 +103,7 @@ public sealed class QueryExecutionService(
                 truncated = true;
                 break;
             }
-            rows.Add(row);
+            rows.Add(NormalizeValues(row));
         }
 
         await transaction.RollbackAsync(cancellationToken);
@@ -105,6 +118,7 @@ public sealed class QueryExecutionService(
             Success         = true,
             Rows            = rows,
             RowCount        = rows.Count,
+            Truncated       = truncated,
             ExecutionTimeMs = elapsedMs,
             Message         = truncated
                 ? $"Query executed successfully; results truncated to {_options.MaxRows} rows."

@@ -301,6 +301,12 @@ All settings live in `appsettings.json` (defaults) and `appsettings.Development.
 
 "See anything" never means "everyone sees everything". Access is decided per API client, enforced in layers.
 
+### Saved questions, boards and learning
+
+- **Save**: under an answer in the chat, "📌 Save" stores its checked SQL. Tick a constant (a date, a number, a name) to make it a parameter. Re-running a saved question never calls the model, and the SQL goes through the engine guard under the caller's *current* profile every time (so a client that later loses a table or personal data loses it here too). Values are typed (`text`, `number`, `date`) and quoted before the SQL is checked again.
+- **Boards**: open `/boards`, group saved questions into a board (KPIs, charts, tables), and use Print / Save as PDF. An item that fails shows "Could not fetch" and the rest still render. Saved questions and boards belong to the client that created them and live in `data/library.json` (`Library:Path`; Docker volume `app-data`).
+- **Learning**: a client with `CanCurate` that rates an answer 👍 (or corrects it with SQL) adds a verified example. Similar later questions get it as a few-shot hint (`EXAMPLES_PER_QUESTION`, `EXAMPLES_MIN_SCORE` on the engine), only if the asking client may run that SQL. A curator can also define a term (`POST /api/glossary`, or the "Wrong" form in the chat); the definition is added to the prompt whenever a question uses the word.
+
 ### Per-client profiles
 
 Every entry in `Authentication:ApiKeys` is a client with its own limits:
@@ -312,12 +318,14 @@ Every entry in `Authentication:ApiKeys` is a client with its own limits:
     "KeySha256": "<sha256 hex of the key>",          // store a hash instead of the key
     "AllowedTables": ["Bookings", "Rooms"],           // or AllowedTablesCsv: "Bookings,Rooms"
     "CanViewPii": false,                              // default: personal data is masked
+    "CanCurate": false,                               // default: may not teach the engine (examples, definitions)
     "DbRole": "analyst_ro" }                          // optional: SET LOCAL ROLE for this client's queries
 ]
 ```
 
 - **AllowedTables**: empty means every table the engine exposes. A listed client can neither retrieve, see (`/schema/tables`) nor query other tables. Bulk schema routes and `/diagnostics/*` are operator-only (unrestricted clients).
 - **CanViewPii** (default `false`): personal columns (`email`, `phone`, `password`, `ssn`, `card_number`, `token`, ... see `PII_COLUMNS`) come back as `***`. This also covers `SELECT *`, aliases and aggregates; filtering, joining or sorting on a protected column is refused rather than leaking through side channels. `count()` and `GROUP BY` stay allowed. The response lists `maskedColumns`, and the chat shows "Personal data hidden".
+- **CanCurate** (default `false`): thumbs-up answers and corrections become verified examples and definitions can be saved. It changes answers for everyone, so give it only to operators.
 - **DbRole**: the query runs as that PostgreSQL role (`SET LOCAL ROLE`), so the database itself refuses anything the role may not read. Treat it as defence in depth: the validators are what block `set_config('role', ...)`-style escapes.
 
 ### Layers (outermost first)
@@ -334,6 +342,8 @@ Every entry in `Authentication:ApiKeys` is a client with its own limits:
 | `ALLOWED_TABLES` | Comma list; everything else is invisible to every client |
 | `HIDDEN_COLUMNS` | `table.column` entries removed from the prompt and refused in SQL |
 | `PII_COLUMNS` | Extra column-name patterns to mask (globs) |
+| `SECRET_COLUMNS` | Column-name globs that are hidden from **every** client, even with `CanViewPii` (password hashes, tokens, API keys, card numbers). Default list built in; empty turns it off |
+| `COLUMN_VALUE_HINTS` | `true` (default): the model sees the distinct values of code-like columns (e.g. `Status` 0/1/2) from planner statistics, never rows; personal-data columns, keys and long values are excluded. `false` keeps them out |
 | `SCHEMA_NOTES_FILE` | JSON of table/column descriptions, hidden columns and a business glossary (see `config/schema-notes.example.json`) |
 | `RETRIEVAL_JOIN_BRIDGES` | Extra join-path tables added after retrieval (default 3) |
 
@@ -377,6 +387,10 @@ Missing or invalid key → `401`. Rate limit exceeded → `429` with `Retry-Afte
 |--------|-------|------------|-------------|
 | `POST` | `/api/query` | `ai` | Run a natural language query end-to-end |
 | `POST` | `/api/query/stream` | `ai` | Same pipeline as server-sent events (`status` ... then one `result` or `error`); used by the chat UI |
+| `GET` / `POST` / `DELETE` | `/api/saved`, `/api/saved/{id}` | `api` | Saved questions (own only). `POST /api/saved/literals` lists the constants of a SQL text; `POST /api/saved/{id}/run` runs one with parameter `values`, no model |
+| `GET` / `POST` / `PUT` / `DELETE` | `/api/boards`, `/api/boards/{id}`, `GET /api/boards/{id}/run` | `api` | Boards: up to 12 saved questions, each run on its own |
+| `POST` | `/api/glossary` | `api` | Teach a business definition (`CanCurate` clients only) |
+| `GET` | `/boards` | none | The library page: saved questions, boards, print to PDF |
 | `POST` | `/api/feedback` | `api` | Rate an answer `correct` / `wrong` (optional `correction`, `schemaVersion`, `model`); appended to `Feedback:Path` (default `logs/feedback.jsonl`) |
 | `GET` | `/api/session` | `api` | Checks the API key only (never touches the AI engine or database); the chat's Connect button uses it |
 | `GET` | `/chat` | none | The chat UI (static page; its API calls still need `X-Api-Key`) |
