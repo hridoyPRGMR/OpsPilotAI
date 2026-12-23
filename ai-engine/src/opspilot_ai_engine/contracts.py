@@ -134,6 +134,36 @@ class GlossaryRequest(ApiModel):
     definition: str = Field(min_length=3, max_length=500)
 
 
+COLUMN_ROLES = ("total", "rate", "id", "label", "time")
+COLUMN_UNITS = ("none", "money", "percent", "count", "days")
+
+
+class ColumnSpec(BaseModel):
+    """What one output column of the query means. Declared by the model that wrote the query (it knows what it
+    selected), so no code has to guess a meaning from the column name.
+
+    role: total = an amount that can be added up (counts, revenue, nights); rate = a value that must not be added
+    (average, rating, ratio, price per night, share); id = an identifier or code (keys, ids, status, year); label = a
+    name or category; time = a date or time.
+    """
+
+    name: str
+    role: str = "label"
+    unit: str = "none"
+
+    @field_validator("role", mode="before")
+    @classmethod
+    def known_role(cls, raw: object) -> str:
+        value = str(raw or "").strip().lower()
+        return value if value in COLUMN_ROLES else "label"
+
+    @field_validator("unit", mode="before")
+    @classmethod
+    def known_unit(cls, raw: object) -> str:
+        value = str(raw or "").strip().lower()
+        return value if value in COLUMN_UNITS else "none"
+
+
 class GenerateSqlResponse(ApiModel):
     sql: str | None
     tables_used: list[str]
@@ -160,6 +190,8 @@ class GenerateSqlResponse(ApiModel):
     assumptions: list[str] = Field(default_factory=list)
     # Set when the request is refused (it asks to change data, to reveal secrets, ...): a refusal is not a question.
     refusal_reason: str | None = None
+    # What each output column of `sql` means (role and unit), declared by the model; empty when it did not say.
+    columns: list[ColumnSpec] = Field(default_factory=list)
 
 
 class HealthRequest(ApiModel):
@@ -228,6 +260,14 @@ class SqlDraft(BaseModel):
     assumptions: list[str] = Field(default_factory=list)
     refusal_reason: str | None = None
     growth_factor: float = 1.0
+    columns: list[ColumnSpec] = Field(default_factory=list)
+
+    @field_validator("columns", mode="before")
+    @classmethod
+    def tidy_columns(cls, raw: object) -> list[object]:
+        # A hint, never a reason to reject an otherwise good answer: drop what is not a usable entry.
+        items = raw if isinstance(raw, list) else []
+        return [c for c in items if isinstance(c, dict) and str(c.get("name") or "").strip()][:40]
 
     @field_validator("growth_factor", mode="before")
     @classmethod
@@ -322,6 +362,19 @@ SQL_DRAFT_JSON_SCHEMA: dict = {
         "assumptions": {"type": "array", "items": {"type": "string"}},
         "refusal_reason": {"type": "string"},
         "growth_factor": {"type": "number"},
+        "columns": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string"},
+                    "role": {"type": "string", "enum": list(COLUMN_ROLES)},
+                    "unit": {"type": "string", "enum": list(COLUMN_UNITS)},
+                },
+                "required": ["name", "role", "unit"],
+                "additionalProperties": False,
+            },
+        },
     },
     "required": [
         "sql_query",
@@ -334,6 +387,7 @@ SQL_DRAFT_JSON_SCHEMA: dict = {
         "assumptions",
         "refusal_reason",
         "growth_factor",
+        "columns",
     ],
     "additionalProperties": False,
 }

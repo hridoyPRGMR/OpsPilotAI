@@ -157,6 +157,9 @@ def test_retriever_appends_bridges_after_the_similarity_results() -> None:
             return [0.0]
 
     class Store:
+        async def is_empty(self):
+            return False
+
         async def search(self, vector, top_k, tables=None):
             return [
                 SchemaMatch(table_name=n, schema_text=n, score=s)

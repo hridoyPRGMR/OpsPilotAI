@@ -32,7 +32,8 @@ public sealed record EngineGenerateSqlResponse(
     IReadOnlyList<string>? Assumptions = null,
     string? RefusalReason = null,
     bool Ordered = false,
-    double GrowthFactor = 1);
+    double GrowthFactor = 1,
+    IReadOnlyList<OpsPilotAI.Features.Query.Models.ColumnSpec>? Columns = null);
 
 public sealed record EngineHealthRequest(IReadOnlyList<string>? AllowedTables, double GrowthFactor = 1);
 

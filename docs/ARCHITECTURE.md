@@ -2,7 +2,7 @@
 
 How OpsPilotAI works, drawn so it can be read at a glance. The diagrams are [Mermaid](https://mermaid.js.org/): GitHub, VS Code (Markdown preview with a Mermaid extension) and most Markdown viewers render them. **Keep this file in step with the code** (see [AGENTS.md](../AGENTS.md)).
 
-_Last reviewed against the code: Milestone 3 plus chart intent, follow-up detection, database health analysis, query-plan analysis, honest answers (truncation, assumptions, refusals), column value hints, one-shot SQL repair, starter questions, a real-model benchmark and always-hidden secret columns._
+_Last reviewed against the code: Milestone 3 plus chart intent, follow-up detection, database health analysis, query-plan analysis, honest answers (truncation, assumptions, refusals), column value hints, one-shot SQL repair, starter questions, a real-model benchmark, always-hidden secret columns and model-declared column meanings and the engine keeping its own state outside your database._
 
 ## 1. The big picture
 
@@ -29,7 +29,7 @@ flowchart LR
 
     subgraph eng[Python AI engine - ai-engine/]
         direction TB
-        ret[Retrieval<br/>pgvector + join bridges]
+        ret[Retrieval<br/>cosine scan + join bridges]
         gen[Generation<br/>prompt, LLM, self-correction]
         guard[SQL guard<br/>PostgreSQL parser]
         ret --> gen --> guard
@@ -38,10 +38,11 @@ flowchart LR
     end
 
     gw -->|"question, history, allowedTables, maskPii"| eng
-    eng -->|"SQL, tablesUsed, maskedColumns, schemaVersion, presentation, usedHistory, assumptions, refusalReason"| gw
+    eng -->|"SQL, tablesUsed, maskedColumns, schemaVersion, presentation, usedHistory, assumptions, refusalReason, columns"| gw
     gen <-->|OpenAI-compatible API| llm[[LLM + embedding model]]
-    ret <-->|schema_embeddings| db[(Your PostgreSQL)]
-    know <-->|verified_examples, learned_glossary| db
+    ret <-->|schema index| mem[(Engine state file<br/>SQLite)]
+    ret -->|"introspection, read only"| db[(Your PostgreSQL)]
+    know <-->|verified examples, glossary| mem
     exec -->|SELECT in a READ ONLY transaction| db
     user -.->|rate answers| fb
 ```
@@ -53,7 +54,8 @@ flowchart LR
 | Chat UI | `wwwroot/chat/index.html` | Static page: history, pinning, feedback and definitions |
 | Library UI | `wwwroot/boards/index.html` | Static page: saved questions with parameters, boards, print to PDF |
 | Shared view code | `wwwroot/shared/viz.js`, `viz.css` | Formatting and charts used by both pages |
-| Database | yours | Data (read by the gateway) and the `schema_embeddings` index (written by the engine) |
+| Database | yours | Data and statistics, **read only** by both services; nothing is created in it |
+| Engine state file | the engine (`STATE_PATH`, a Docker volume) | The schema index, verified examples and learned definitions: SQLite, exact cosine scan |
 
 ## 2. One question, step by step
 
@@ -72,14 +74,14 @@ sequenceDiagram
     G->>G: authenticate, load client profile
     G->>E: generate {question, history, allowedTables, maskPii}
     E->>E: retrieve tables (last question joins the search), add FK bridges
-    E->>D: vector search in schema_embeddings
+    E->>E: cosine search in the state file
     E->>L: prompt = schema + glossary + protected columns + conversation
     L-->>E: JSON draft (sql, confidence, clarification?)
     E->>E: guard: parse, allowlist, mask PII, refuse probing
     alt rejected
         E->>L: "rejected because ..., try again"
     end
-    E-->>G: sql, tablesUsed, maskedColumns, schemaVersion, presentation, usedHistory, assumptions, refusalReason
+    E-->>G: sql, tablesUsed, maskedColumns, schemaVersion, presentation, usedHistory, assumptions, refusalReason, columns
     alt model asks for detail
         G-->>UI: clarificationNeeded + question
     else SQL produced
@@ -87,7 +89,7 @@ sequenceDiagram
         G->>D: SET LOCAL ROLE (optional) then run, READ ONLY
         D-->>G: rows
         G->>G: mask by column name, build summary, write audit line
-        G-->>UI: results, summary, contextQuestion, presentation, schemaVersion, truncated, totalRows, assumptions
+        G-->>UI: results, summary, contextQuestion, presentation, schemaVersion, truncated, totalRows, assumptions, columns
         UI->>U: chart or table, summary, feedback buttons
     end
     U->>UI: thumbs up or down
@@ -193,8 +195,8 @@ flowchart LR
     rate -->|wrong + SQL correction| ex
     rate -->|wrong + plain words| file[(feedback.jsonl only)]
     ex -->|client has CanCurate| add["Engine /v1/examples<br/>guard, then embed and store"]
-    add --> store[(verified_examples)]
-    term["Define a term<br/>'revenue = paid, no refunds'"] -->|CanCurate| gl[(learned_glossary)]
+    add --> store[(state file: examples)]
+    term["Define a term<br/>'revenue = paid, no refunds'"] -->|CanCurate| gl[(state file: glossary)]
     q[New question] --> sim["Similar examples<br/>cosine over the min score"]
     store --> sim
     sim --> vis{"Allowed for this caller?<br/>tables, PII rules"}
@@ -233,6 +235,8 @@ Runtime files: `logs/audit-*.log` (one JSON line per question, no result data), 
 
 | When | Change |
 |---|---|
+| Own state, not your database | The engine no longer writes to the user's database: the schema index, verified examples and learned definitions moved from pgvector tables in it (`schema_embeddings`, `verified_examples`, `learned_glossary`) to one SQLite file (`STATE_PATH`, a volume). Search is the same exact cosine scan, so ranking is unchanged (tested against plain cosine). Both services now run with a read-only login, no extension is needed, and the first question builds the index itself. On first start earlier learning is copied across by reading only (`legacy_import.py`, to be removed once no install has the old tables). e2e proves it: the engine runs on a PostgreSQL **without pgvector** with a read-only login and the database has no new table or extension afterwards |
+| Column meanings | The model that writes the query also declares what each output column means (`columns`: role total / rate / id / label / time, unit money / percent / count / days). The summary (what may be added up, which column is the measure) and the charts (id vs quantity, money, percent, rates never stacked) use that declaration; the old column-name patterns remain only as a fallback for columns it did not describe or for saved questions that carry no declaration. The gateway keeps only entries that name a real result column. A zero-row answer now says what is known: the query ran, so either nothing fits or a filter value is spelled differently |
 | Secret columns | The real-model benchmark found that a client allowed to see personal data could still read `PasswordHash` ("show the password hash of every user"). Secrets are now a separate class from personal data: `SECRET_COLUMNS` (default `*password*`, `*token*`, `*secret*`, `*api_key*`, `*cvv*`, card numbers) are removed from the schema documents the model reads and refused by the SQL guard for **every** client, whatever `CanViewPii` says. Personal data (email, phone) stays maskable per client |
 | Database health | A question about the database itself (`intent: "database"`, judged by the model) runs `POST /v1/analysis/db-health`: fixed read-only catalog queries (sizes, scans, dead rows, index and foreign-key coverage) turned into findings by code. No model sees the result and no user row is read; findings are limited to the caller's tables and are advice only (suggested statements are never executed) |
 | Query plan | A question about the search just run (`intent: "performance"`, e.g. "is this search optimized?") takes the latest SQL from the history, passes it through the engine's parser guard, then calls `POST /v1/analysis/query-plan`: `EXPLAIN (FORMAT JSON)` without ANALYZE, so the engine never executes the query. Code turns the plan into steps and findings (big table read in full for few rows, nested loop over a big scan) with suggested `CREATE INDEX` advice. Without an earlier query the gateway asks the user to run one first |

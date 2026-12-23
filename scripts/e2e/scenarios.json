@@ -252,6 +252,31 @@
       "growth_factor": 10
     }
   ],
+  "points earned per tier": [
+    {
+      "sql": "SELECT 'gold' AS \"Tier\", 30 AS \"Score\" UNION ALL SELECT 'silver', 10 ORDER BY 2 DESC",
+      "tables": [
+        "Bookings"
+      ],
+      "columns": [
+        {"name": "Tier", "role": "label", "unit": "none"},
+        {"name": "Score", "role": "total", "unit": "count"}
+      ]
+    }
+  ],
+  "points average per tier": [
+    {
+      "sql": "SELECT 'gold' AS \"Tier\", 30 AS \"Points\" UNION ALL SELECT 'silver', 10 ORDER BY 2 DESC",
+      "tables": [
+        "Bookings"
+      ],
+      "columns": [
+        {"name": "tier", "role": "label", "unit": "none"},
+        {"name": "points", "role": "rate", "unit": "none"},
+        {"name": "invented", "role": "total", "unit": "money"}
+      ]
+    }
+  ],
   "length of stay per status": [
     {
       "sql": "SELECT \"Status\", count(*) * INTERVAL '1 day' AS \"Stay\" FROM \"Bookings\" GROUP BY \"Status\" ORDER BY \"Status\"",

@@ -1,19 +1,18 @@
 """What the engine learns from use: verified question -> SQL examples and corrected definitions.
 
-Both live in the user's own database next to the schema index and are created on first use.
-Everything here is best effort: if the tables cannot be created or read (no privilege, wrong
-vector size) the engine logs it and answers as before, so learning can never break a question.
+Both live in the engine's own state file (see state.py), never in your database.
+Everything here is best effort: if the file cannot be read (or an example was embedded with another model, so its
+vector has the wrong size) the engine logs it and answers as before, so learning can never break a question.
 """
 
+import asyncio
 import logging
 import re
 from dataclasses import dataclass
 from typing import Protocol
 
-from psycopg_pool import AsyncConnectionPool
-
-from opspilot_ai_engine.retrieval import Embedder, to_vector_literal
-from opspilot_ai_engine.schema_catalog import EXAMPLES_TABLE, GLOSSARY_TABLE
+from opspilot_ai_engine.retrieval import Embedder
+from opspilot_ai_engine.state import StateDb, best_matches, pack
 
 log = logging.getLogger(__name__)
 
@@ -50,108 +49,81 @@ def matching_terms(terms: dict[str, str], *texts: str) -> dict[str, str]:
     return found
 
 
-class PgKnowledge:
-    def __init__(self, pool: AsyncConnectionPool, embedder: Embedder, dimensions: int) -> None:
-        self._pool = pool
+class LocalKnowledge:
+    """Verified examples and learned definitions, kept in the engine's own state file."""
+
+    def __init__(self, state: StateDb, embedder: Embedder, dimensions: int) -> None:
+        self._state = state
         self._embedder = embedder
         self._dimensions = dimensions
-        self._ready = False
-
-    async def _ensure(self) -> None:
-        if self._ready:
-            return
-        ddl = f"""
-            CREATE TABLE IF NOT EXISTS {EXAMPLES_TABLE} (
-                id             BIGSERIAL PRIMARY KEY,
-                question       TEXT NOT NULL,
-                question_key   TEXT NOT NULL UNIQUE,
-                sql_text       TEXT NOT NULL,
-                schema_version TEXT,
-                embedding      vector({self._dimensions}) NOT NULL,
-                created_at     TIMESTAMPTZ DEFAULT NOW()
-            );
-            CREATE TABLE IF NOT EXISTS {GLOSSARY_TABLE} (
-                term       TEXT PRIMARY KEY,
-                definition TEXT NOT NULL,
-                updated_at TIMESTAMPTZ DEFAULT NOW()
-            );
-        """
-        async with self._pool.connection() as conn:
-            await conn.execute(ddl)  # type: ignore[arg-type]  # static DDL
-        self._ready = True
 
     async def add_example(self, question: str, sql: str, schema_version: str | None) -> int:
-        await self._ensure()
-        vector = to_vector_literal(await self._embedder.embed_one(question))
-        async with self._pool.connection() as conn:
-            cur = await conn.execute(
-                f"""INSERT INTO {EXAMPLES_TABLE} (question, question_key, sql_text, schema_version, embedding)
-                    VALUES (%s, %s, %s, %s, %s::vector)
-                    ON CONFLICT (question_key) DO UPDATE
-                      SET sql_text = EXCLUDED.sql_text, schema_version = EXCLUDED.schema_version,
-                          embedding = EXCLUDED.embedding, created_at = NOW()
-                    RETURNING id""",  # type: ignore[arg-type]
-                (question.strip(), normalise(question), sql, schema_version, vector),
-            )
-            row = await cur.fetchone()
-        return int(row[0])  # type: ignore[index]
+        vector = pack(await self._embedder.embed_one(question))
+        rows = await asyncio.to_thread(
+            self._state.execute,
+            """INSERT INTO examples (question, question_key, sql_text, schema_version, embedding, dims)
+               VALUES (?, ?, ?, ?, ?, ?)
+               ON CONFLICT (question_key) DO UPDATE
+                 SET sql_text = excluded.sql_text, schema_version = excluded.schema_version,
+                     embedding = excluded.embedding, dims = excluded.dims, created_at = CURRENT_TIMESTAMP
+               RETURNING id""",
+            (question.strip(), normalise(question), sql, schema_version, vector, self._dimensions),
+        )
+        return int(rows[0]["id"])
 
     async def similar(self, question: str, limit: int, min_score: float) -> list[Example]:
         try:
-            await self._ensure()
-            vector = to_vector_literal(await self._embedder.embed_one(question))
-            async with self._pool.connection() as conn:
-                cur = await conn.execute(
-                    f"""SELECT id, question, sql_text, 1 - (embedding <=> %s::vector) AS score
-                        FROM {EXAMPLES_TABLE} ORDER BY embedding <=> %s::vector LIMIT %s""",  # type: ignore[arg-type]
-                    (vector, vector, limit),
-                )
-                rows = await cur.fetchall()
+            vector = await self._embedder.embed_one(question)
+            rows = await asyncio.to_thread(
+                self._state.execute,
+                "SELECT id, question, sql_text, embedding FROM examples WHERE dims = ?",
+                (self._dimensions,),
+            )
+            by_id = {str(r["id"]): (r["question"], r["sql_text"]) for r in rows}
+            best = best_matches(vector, ((str(r["id"]), r["embedding"]) for r in rows), limit)
         except Exception as exc:  # learning must never break answering
             log.warning("Verified examples unavailable: %s", exc)
             return []
-        return [Example(r[0], r[1], r[2], float(r[3])) for r in rows if float(r[3]) >= min_score]
+        return [
+            Example(int(key), by_id[key][0], by_id[key][1], score)
+            for key, score in best
+            if score >= min_score
+        ]
 
     async def list_examples(self, limit: int) -> list[Example]:
-        await self._ensure()
-        async with self._pool.connection() as conn:
-            cur = await conn.execute(
-                f"SELECT id, question, sql_text FROM {EXAMPLES_TABLE} ORDER BY id DESC LIMIT %s",  # type: ignore[arg-type]
-                (limit,),
-            )
-            return [Example(r[0], r[1], r[2]) for r in await cur.fetchall()]
+        rows = await asyncio.to_thread(
+            self._state.execute,
+            "SELECT id, question, sql_text FROM examples ORDER BY id DESC LIMIT ?",
+            (limit,),
+        )
+        return [Example(r["id"], r["question"], r["sql_text"]) for r in rows]
 
     async def delete_example(self, example_id: int) -> bool:
-        await self._ensure()
-        async with self._pool.connection() as conn:
-            cur = await conn.execute(f"DELETE FROM {EXAMPLES_TABLE} WHERE id = %s", (example_id,))  # type: ignore[arg-type]
-            return cur.rowcount > 0
+        removed = await asyncio.to_thread(
+            self._state.rowcount, "DELETE FROM examples WHERE id = ?", (example_id,)
+        )
+        return removed > 0
 
     async def put_term(self, term: str, definition: str) -> None:
-        await self._ensure()
-        async with self._pool.connection() as conn:
-            await conn.execute(
-                f"""INSERT INTO {GLOSSARY_TABLE} (term, definition) VALUES (%s, %s)
-                    ON CONFLICT (term) DO UPDATE SET definition = EXCLUDED.definition, updated_at = NOW()""",  # type: ignore[arg-type]
-                (normalise(term), definition.strip()),
-            )
+        await asyncio.to_thread(
+            self._state.execute,
+            """INSERT INTO glossary (term, definition) VALUES (?, ?)
+               ON CONFLICT (term) DO UPDATE SET definition = excluded.definition, updated_at = CURRENT_TIMESTAMP""",
+            (normalise(term), definition.strip()),
+        )
 
     async def delete_term(self, term: str) -> bool:
-        await self._ensure()
-        async with self._pool.connection() as conn:
-            cur = await conn.execute(
-                f"DELETE FROM {GLOSSARY_TABLE} WHERE term = %s", (normalise(term),)
-            )  # type: ignore[arg-type]
-            return cur.rowcount > 0
+        removed = await asyncio.to_thread(
+            self._state.rowcount, "DELETE FROM glossary WHERE term = ?", (normalise(term),)
+        )
+        return removed > 0
 
     async def list_terms(self) -> dict[str, str]:
         try:
-            await self._ensure()
-            async with self._pool.connection() as conn:
-                cur = await conn.execute(
-                    f"SELECT term, definition FROM {GLOSSARY_TABLE} ORDER BY term"
-                )  # type: ignore[arg-type]
-                return {r[0]: r[1] for r in await cur.fetchall()}
+            rows = await asyncio.to_thread(
+                self._state.execute, "SELECT term, definition FROM glossary ORDER BY term"
+            )
         except Exception as exc:
             log.warning("Learned glossary unavailable: %s", exc)
             return {}
+        return {r["term"]: r["definition"] for r in rows}

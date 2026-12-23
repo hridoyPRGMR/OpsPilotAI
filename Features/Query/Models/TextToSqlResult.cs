@@ -22,6 +22,8 @@ public sealed record TextToSqlResult
     public bool Truncated { get; init; }
     /// <summary>The SQL has an ORDER BY, so a cut-off result shows its top rows.</summary>
     public bool Ordered { get; init; }
+    /// <summary>What each output column means, as declared by the model (empty when it did not say).</summary>
+    public IReadOnlyList<ColumnSpec> Columns { get; init; } = [];
     /// <summary>Choices the model made that the user did not state (a column, a date, a definition).</summary>
     public IReadOnlyList<string> Assumptions { get; init; } = [];
     /// <summary>Why the request was refused (it is not a question that more detail would fix).</summary>

@@ -28,6 +28,8 @@ log = logging.getLogger(__name__)
 VECTOR_TABLE = "schema_embeddings"
 EXAMPLES_TABLE = "verified_examples"
 GLOSSARY_TABLE = "learned_glossary"
+# Tables an earlier version created inside the user's database. The engine no longer writes anything there, but old
+# installs still have them, so they stay hidden from the schema the model reads.
 ENGINE_TABLES = (VECTOR_TABLE, EXAMPLES_TABLE, GLOSSARY_TABLE)
 
 Graph = dict[str, list[Relationship]]

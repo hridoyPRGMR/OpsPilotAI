@@ -45,7 +45,7 @@ public sealed class QueryOrchestrationService(
             return await ValidateAndRunAsync(
                 check.Sql, client, relevant: check.TablesUsed, tablesUsed: check.TablesUsed, confidence: 1.0,
                 engineMasked: check.MaskedColumns, schemaVersion: null, model: "saved", contextQuestion: null,
-                presentation: null, progress: null, cancellationToken);
+                presentation: null, columns: null, progress: null, cancellationToken);
         });
 
     private async Task<TextToSqlResult> AuditedAsync(
@@ -217,7 +217,7 @@ public sealed class QueryOrchestrationService(
         var context = generation.UsedHistory && history is { Count: > 0 } ? history[^1].Question : null;
         Task<TextToSqlResult> Run(string sql, EngineGenerateSqlResponse g) => ValidateAndRunAsync(
             sql, client, g.RelevantTables, g.TablesUsed, g.ConfidenceScore,
-            g.MaskedColumns, g.SchemaVersion, g.Model, context, g.Presentation, progress, cancellationToken);
+            g.MaskedColumns, g.SchemaVersion, g.Model, context, g.Presentation, g.Columns, progress, cancellationToken);
 
         TextToSqlResult result;
         try
@@ -254,6 +254,7 @@ public sealed class QueryOrchestrationService(
         string? model,
         string? contextQuestion,
         string? presentation,
+        IReadOnlyList<ColumnSpec>? columns,
         IProgress<QueryProgress>? progress,
         CancellationToken cancellationToken)
     {
@@ -298,6 +299,7 @@ public sealed class QueryOrchestrationService(
 
         // Personal data is hidden by name here as well, whatever the SQL looked like.
         var masked = masker.Mask(executionResult.Rows, client.CanViewPii);
+        var aligned = ColumnSpecs.Align(masked.Rows, columns);
         var maskedColumns = (engineMasked ?? [])
             .Concat(masked.MaskedColumns)
             .Distinct(StringComparer.OrdinalIgnoreCase)
@@ -323,7 +325,8 @@ public sealed class QueryOrchestrationService(
             MaskedColumns   = maskedColumns,
             Truncated       = executionResult.Truncated,
             TotalRows       = totalRows,
-            Summary         = ResultSummarizer.Summarize(masked.Rows, executionResult.Truncated, totalRows),
+            Summary         = ResultSummarizer.Summarize(masked.Rows, executionResult.Truncated, totalRows, aligned),
+            Columns         = aligned,
             ContextQuestion = contextQuestion,
             SchemaVersion   = schemaVersion,
             Model           = model,

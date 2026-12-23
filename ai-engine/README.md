@@ -7,14 +7,14 @@ It owns **schema retrieval** and **LLM orchestration**. It does **not** authenti
 ```
 .NET gateway ──X-Engine-Key──▶ opspilot-ai-engine
                                ├─ schema_catalog  information_schema → tables, FKs, inferred *_id links → semantic docs
-                               ├─ retrieval       embeddings (OpenAI-compatible) → pgvector (schema_embeddings) → top-K
+                               ├─ retrieval       embeddings (OpenAI-compatible) → local state file (cosine scan) → top-K
                                ├─ generation      prompt → LLM JSON output → validate → self-correct retry
                                └─ sql_safety      single statement, SELECT/WITH only, write keywords blocked
 ```
 
 ## How generation works
 
-1. Embed the question and fetch the top-K most similar table documents from pgvector.
+1. Embed the question and fetch the top-K most similar table documents from the schema index.
 2. Build a prompt with the rules and the retrieved schema.
 3. Ask the LLM for structured JSON (`response_format: json_schema`):
    `sql_query`, `tables_used`, `confidence_score`, `clarification_needed`, `clarification_question`.
@@ -67,7 +67,8 @@ Environment variables (or `ai-engine/.env` when run outside Docker). In Docker, 
 | Variable | Default | Notes |
 |----------|---------|-------|
 | `ENGINE_API_KEY` | (required) | Shared secret with the gateway (`AiEngine:ApiKey`), min 16 chars |
-| `DATABASE_URL` | `postgresql://postgres:your-password@localhost:5432/yourdb` | Your database (needs pgvector): introspection + `schema_embeddings` index. URL or `host=... dbname=...` form |
+| `DATABASE_URL` | `postgresql://postgres:your-password@localhost:5432/yourdb` | Your database, **read only** (no extension, nothing created in it): introspection and statistics. URL or `host=... dbname=...` form |
+| `STATE_PATH` | `opspilot-state.sqlite` | The engine's own memory: schema index, verified examples, learned definitions. Keep it on a volume (Compose does) so a restart does not pay for embeddings again |
 | `DB_SCHEMA` | `public` | Schema to introspect |
 | `LLM_BASE_URL` / `LLM_API_KEY` / `LLM_MODEL` | `http://localhost:8080/v1` / `local-dev-key` / `qwen2.5-coder` | Any OpenAI-compatible chat server |
 | `LLM_TEMPERATURE` / `LLM_MAX_TOKENS` | `0.0` / `512` | |
@@ -101,9 +102,9 @@ Point the `LLM_*` and/or `EMBEDDING_*` settings at any OpenAI-compatible API, su
 - **Google Gemini**: base URL `https://generativelanguage.googleapis.com/v1beta/openai/` with your AI Studio key in `LLM_API_KEY` / `EMBEDDING_API_KEY`. Gemini 3+ models always reason, so set `LLM_REASONING_EFFORT=low` and raise `LLM_MAX_TOKENS` (e.g. `4096`). `gemini-embedding-2` returns 3072 dimensions (`EMBEDDING_DIMENSIONS=3072`). See the root `.env.example`. Free-tier keys have per-model quotas, and some models have none (`429`, `limit: 0`). Gemini can also return `503` under high demand, so keep `LLM_TIMEOUT_SECONDS` low (e.g. `20`) so a stuck call fails fast.
 - Hosted APIs are fast, so lower `LLM_TIMEOUT_SECONDS` (and `AiEngine:TimeoutSeconds` in the gateway) accordingly.
 
-> The index lives in a `schema_embeddings` table in your database (pgvector `vector(n)` column, cosine search with `<=>`). If the `vector` extension isn't enabled, the engine enables it when it can, or reports exactly what to do.
+> The index lives in the engine's own SQLite file (`STATE_PATH`), never in your database: one row per table with a unit-length float32 embedding. Search is an exact cosine scan (`math.sumprod`), so recall is always complete and it takes milliseconds up to a few thousand tables. The first question after an install builds the index itself; `POST /v1/schema/index` rebuilds it on demand. Changing `EMBEDDING_DIMENSIONS` drops the old rows and rebuilds.
 >
-> The vector table holds one row per user table, so it uses exact search with no ANN index. That is fast at this size, and recall is always complete. If an older IVFFlat index from the previous .NET bootstrap exists, it is dropped on the next index rebuild, because it returned incomplete results on small tables.
+> Earlier versions kept this in your database (`schema_embeddings`, `verified_examples`, `learned_glossary`). On first start the engine copies the learned examples and definitions across by reading only, and leaves the old tables for you to drop.
 
 ## Development
 

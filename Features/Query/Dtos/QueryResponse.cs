@@ -32,4 +32,5 @@ public sealed record QueryResponse(
     long? TotalRows = null,
     IReadOnlyList<string>? Assumptions = null,
     string? Refusal = null,
-    bool Ordered = false);
+    bool Ordered = false,
+    IReadOnlyList<Models.ColumnSpec>? Columns = null);

@@ -56,14 +56,19 @@ const ISO_DATE = /^\d{4}-\d{2}-\d{2}$/, ISO_TIME = /^\d{4}-\d{2}-\d{2}[T ]\d{2}:
 const nfCache = {};
 const nf = d => nfCache[d] ??= new Intl.NumberFormat("en-US", { minimumFractionDigits: d, maximumFractionDigits: d });
 
-function describeColumns(cols, rows) {
+// `spec` is what the model declared about each column (role: total|rate|id|label|time, unit: money|percent|count|days|none).
+// Where it says something, that wins; the name patterns above are only the fallback for columns it did not describe.
+function describeColumns(cols, rows, spec = []) {
+  const declared = new Map((spec || []).map(c => [String(c.name).toLowerCase(), c]));
   return cols.map(name => {
     const vals = rows.map(r => r[name]).filter(v => v !== null && v !== undefined);
-    const info = { name, kind: "text", decimals: 0, plain: PLAIN_NUM.test(name), percent: /(percent|pct)/i.test(name) };
+    const d0 = declared.get(name.toLowerCase());
+    const info = { name, kind: "text", decimals: 0, plain: d0 ? d0.role === "id" : PLAIN_NUM.test(name),
+      percent: d0 ? d0.unit === "percent" : /(percent|pct)/i.test(name), rate: d0 ? d0.role === "rate" : undefined, declared: !!d0 };
     if (!vals.length) return info;
     if (vals.every(v => typeof v === "number" && Number.isFinite(v))) {
       info.kind = "number";
-      const money = MONEY.test(name) && !NOT_MONEY.test(name);
+      const money = d0 ? d0.unit === "money" : MONEY.test(name) && !NOT_MONEY.test(name);
       let d = 0;
       for (const v of vals) { const t = String(v); if (!/e/i.test(t) && t.includes(".")) d = Math.max(d, t.split(".")[1].length); }
       info.decimals = Math.min(money ? Math.max(d, 2) : d, 4);
@@ -122,10 +127,10 @@ function pickCharts(infos, rows, hint = "auto") {
   const texty = infos.filter(i => i !== time && !idLike(i) && (i.kind === "text" || i.kind === "date" || i.kind === "datetime"));
   const label = texty[0], cat = texty.find(i => i !== label && distinct(i) > 1 && distinct(i) <= 6);
   // Ratings, scores and rates are not "how much": prefer real quantities as the measure, and never stack unrelated ones.
-  const averageLike = i => /(rating|score|star|rank|avg|average|mean|rate|ratio|pct|percent|level)/i.test(i.name);
+  const averageLike = i => i.rate ?? /(rating|score|star|rank|avg|average|mean|rate|ratio|pct|percent|level)/i.test(i.name);
   const measures = numeric.filter(i => !averageLike(i)).length ? numeric.filter(i => !averageLike(i)) : numeric;
   const fewLabels = label && distinct(label) <= 12;
-  const wholeOk = i => !averageLike(i) && !/(min|max)/i.test(i.name);
+  const wholeOk = i => !averageLike(i) && (i.declared || !/(min|max)/i.test(i.name));
   // several measures only share an axis when their sizes are comparable
   const peak = i => Math.max(...rows.map(r => Math.abs(typeof r[i.name] === "number" ? r[i.name] : 0)), 0);
   const comparable = measures.filter(i => { const p = peak(measures[0]), q = peak(i); return p > 0 && q > 0 && Math.max(p, q) / Math.min(p, q) < 20; }).slice(0, 4);
@@ -329,7 +334,7 @@ function buildChart(spec, rows) {
 function renderResultView(res, opts = {}) {
   const meta = opts.meta ? h("span", { class: "qmeta" }, opts.meta) : null;
   const rows = res.results || [], cols = rows.length ? Object.keys(rows[0]) : [];
-  const infos = describeColumns(cols, rows);
+  const infos = describeColumns(cols, rows, res.columns);
   const table = () => h("div", { class: "card tablewrap" }, h("table", {},
     h("thead", {}, h("tr", {}, infos.map(i => h("th", { class: i.kind === "number" ? "num" : "" }, i.name)))),
     h("tbody", {}, rows.map(r => h("tr", {}, infos.map(i => h("td", { class: i.kind === "number" ? "num" : "", title: typeof r[i.name] === "string" ? r[i.name] : "" }, cellNode(i, r[i.name]))))))));

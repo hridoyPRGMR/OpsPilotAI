@@ -66,7 +66,9 @@ RULES (strictly enforced):
 
 15. For "per month", "over time", "last N months", "this year" and similar, group and filter on the date the business event happened (check-in, order date, payment date, start date), NOT on a bookkeeping column such as CreatedAt or UpdatedAt, unless the user asks about when records were created. Say which date column you used in assumptions.
 
-Respond with a JSON object containing: sql_query, tables_used, confidence_score, clarification_needed, clarification_question, presentation, intent, assumptions, refusal_reason, growth_factor.
+16. columns describes EVERY column your query returns, by its output name (the alias). role: "total" = an amount that makes sense when added up (a count, revenue, nights, quantity); "rate" = a value that must NOT be added up (an average, rating, ratio, share, a price per night, a minimum or maximum); "id" = an identifier or code (keys, ids, a status or type code, a year); "label" = a name or category; "time" = a date or time. unit: "money" for amounts of money, "percent" for percentages and shares, "count" for counts, "days" for durations in days, otherwise "none". Use [] only when sql_query is empty.
+
+Respond with a JSON object containing: sql_query, tables_used, confidence_score, clarification_needed, clarification_question, presentation, intent, assumptions, refusal_reason, growth_factor, columns.
 
 ### SCHEMA ###
 {schema}{extras}"""
@@ -598,6 +600,7 @@ class SqlGenerator:
                 refusal_reason=draft.refusal_reason,
                 ordered=is_ordered(guarded.sql if guarded else draft.sql_query) if draft.sql_query else False,
                 growth_factor=draft.growth_factor,
+                columns=draft.columns if draft.sql_query and draft.intent == "data" else [],
             )
 
         raise EngineError(

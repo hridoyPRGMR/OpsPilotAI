@@ -425,3 +425,28 @@ def test_starter_questions_are_written_from_the_schema_and_cached() -> None:
     assert first == again == ["How many films do we have?", "Which actors appear in the most films?"]  # too-short "x" dropped
     assert len(llm.calls) == 1  # the second call came from the cache
     assert "film" in llm.calls[0][0]["content"] and "SCHEMA" in llm.calls[0][0]["content"]
+
+
+def test_column_descriptions_are_cleaned_and_never_reject_an_answer() -> None:
+    from opspilot_ai_engine.contracts import SqlDraft
+
+    draft = SqlDraft.model_validate(
+        {
+            "sql_query": "SELECT 1 AS n",
+            "tables_used": ["t"],
+            "confidence_score": 0.9,
+            "columns": [
+                {"name": "Revenue", "role": "TOTAL", "unit": "Money"},
+                {"name": "Score", "role": "nonsense", "unit": "euros"},
+                {"name": "  ", "role": "total", "unit": "none"},
+                "not-a-dict",
+            ],
+        }
+    )
+    assert [(c.name, c.role, c.unit) for c in draft.columns] == [
+        ("Revenue", "total", "money"),
+        ("Score", "label", "none"),
+    ]
+    assert SqlDraft.model_validate(
+        {"sql_query": "SELECT 1", "tables_used": ["t"], "confidence_score": 0.9, "columns": "oops"}
+    ).columns == []

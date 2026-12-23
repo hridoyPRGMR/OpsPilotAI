@@ -102,7 +102,8 @@ def main() -> int:
                 f"uvicorn.run('opspilot_ai_engine.main:app', port={ENGINE}, loop='none')")
     start(["uv", "run", "--offline", "python", "-c", launcher],
           {"ENGINE_API_KEY": ENGINE_KEY,
-           "DATABASE_URL": f"postgresql://opspilot_engine:enginepw@{host}:{port}/hotel",
+           "DATABASE_URL": f"postgresql://opspilot_engine:enginepw@{host}:{port}/hotel",   # read-only: it creates nothing
+           "STATE_PATH": str(tmp / "engine-state.sqlite"),
            "LLM_BASE_URL": f"http://127.0.0.1:{STUB}/v1", "EMBEDDING_BASE_URL": f"http://127.0.0.1:{STUB}/v1",
            "EMBEDDING_DIMENSIONS": "8", "LLM_MAX_ATTEMPTS": "2",
            "HIDDEN_COLUMNS": "Users.InternalNote",
@@ -245,6 +246,12 @@ def main() -> int:
     check("a query the database rejects is corrected once", s == 200 and fx.get("success") and "CheckIn" in str(fx.get("sql")), (s, fx.get("error"), fx.get("sql")))
     s, gr = ask("admin", "ready for ten times more bookings")
     check("a growth question projects the sizes", s == 200 and gr.get("success") and gr.get("summary", "").startswith("At 10x the data") and any("rows_at_10x" in r for r in gr.get("results", [])), (s, gr.get("summary")))
+    # The model declares what each column means: that, not the column's name, decides what the summary may add up.
+    s, tot = ask("admin", "points earned per tier")
+    check("a column the model calls a total is summed even though its name sounds like a rating", s == 200 and tot.get("success") and "sum 40" in str(tot.get("summary")), (s, tot.get("summary")))
+    check("the declared column meanings reach the UI", [c["role"] for c in tot.get("columns", [])] == ["label", "total"], tot.get("columns"))
+    s, avg = ask("admin", "points average per tier")
+    check("a column the model calls a rate is never summed, and an invented column name is dropped", s == 200 and avg.get("success") and "average 20" in str(avg.get("summary")) and "sum" not in str(avg.get("summary")) and [c["name"] for c in avg.get("columns", [])] == ["Tier", "Points"], (s, avg.get("summary"), avg.get("columns")))
     s, iv = ask("admin", "length of stay per status")
     check("an interval comes back as a number of days, not 00:00:00 text", s == 200 and iv.get("success") and all(isinstance(r.get("Stay"), (int, float)) for r in iv.get("results", [])) and iv.get("results"), (s, iv.get("results")))
     s, hv = ask("viewer", "please analyze the database")
@@ -340,6 +347,21 @@ def main() -> int:
 
     s, sug = call("GET", f"http://127.0.0.1:{GATEWAY}/api/suggestions", KEYS["viewer"])
     check("starter questions come from the model, not a template", s == 200 and "Which hotels earn the most?" in json.dumps(sug), (s, sug))
+
+    # The engine keeps its own memory in a local file: your database is only read, nothing is created in it.
+    probe = subprocess.run(
+        ["uv", "run", "--offline", "python", "-c",
+         "import json,sys,psycopg;"
+         "c=psycopg.connect(sys.argv[1]);"
+         "t=[r[0] for r in c.execute(\"select tablename from pg_tables where schemaname='public' order by 1\")];"
+         "e=[r[0] for r in c.execute('select extname from pg_extension order by 1')];"
+         "print(json.dumps({'tables':t,'extensions':e}))",
+         f"postgresql://opspilot_reader:readerpw@{host}:{port}/hotel"],
+        cwd=ROOT / "ai-engine", capture_output=True, text=True)
+    objects = json.loads(probe.stdout.strip().splitlines()[-1]) if probe.returncode == 0 else {}
+    check("the engine created no table in your database", objects.get("tables") == ["Bookings", "Rooms", "Users"], objects or probe.stderr[-300:])
+    check("and needed no extension (no pgvector)", objects.get("extensions") == ["plpgsql"], objects)
+    check("its own memory is a local file", (tmp / "engine-state.sqlite").stat().st_size > 0 if (tmp / "engine-state.sqlite").exists() else False)
 
     print("\naudit trail")
     time.sleep(1)

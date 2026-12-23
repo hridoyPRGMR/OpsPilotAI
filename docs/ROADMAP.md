@@ -28,7 +28,7 @@ Primary user: an operations, support or sales lead at a small or mid-size compan
 **Before Milestone 3, put it in front of 3-5 real users** with their own database and note which questions they ask. Their questions decide what to build next; this roadmap is a hypothesis until then.
 
 ## Done
-- Gateway (.NET) + AI engine (FastAPI), pgvector retrieval, read-only execution, validators on both sides.
+- Gateway (.NET) + AI engine (FastAPI), schema retrieval (exact cosine scan over the engine's own SQLite state file, so the user's database is only read), read-only execution, validators on both sides.
 - Eval harness and eval dashboard (`ai-engine/evals/`).
 - Web chat at `/chat` with streaming progress, Show SQL, CSV download, clarification, Stop.
 - LLM fallback model; clear "model busy" message.
@@ -81,6 +81,14 @@ Heavy template mapping is parked (see below). Most of its value comes from somet
 9. **Customer 360.** Parameterised saved question: "everything we hold about customer X" (support view and GDPR-style requests), subject to PII permissions.
 
 Report planner (LLM splits a big question into sections) is optional here and comes after boards work by hand. Each section is a separate validated query with a time and call budget; a failed section shows "could not fetch" instead of breaking the report.
+
+## Milestone 3.5: Easy to set up, not tied to one database
+Root cause being removed: the engine mixed "the user's data" with "its own state" in one connection to the user's database, which forced an extension, write access and a single database engine.
+1. **Own state outside your database. DONE.** Schema index, verified examples and glossary live in a SQLite file; both services use a read-only login; no extension; the first question builds the index; earlier learning is imported once. Proven by e2e on a PostgreSQL without pgvector.
+2. **First-run wizard in the chat UI:** paste a connection string, test it, check privileges and show the exact SQL for a read-only user, choose tables, index, show starter questions. One `DATABASE_URL`.
+3. **A `Dialect` interface** (introspect, check SQL, read the plan, value statistics, run read only) with PostgreSQL as its first implementation; no module outside it may import a database driver (enforced by a test).
+4. **SQLite / DuckDB and CSV or Excel upload** (no database needed).
+5. **MySQL**, then SQL Server. Each dialect must pass the same guard test suite and the e2e scenarios before it ships; the database's own read-only login stays the last line of defence.
 
 ## Milestone 4: Reach
 - **Embedding:** documented `/api/query` contract, a tiny JS widget, CORS and key-scoping, for "Ask your data" inside other apps.

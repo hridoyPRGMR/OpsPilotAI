@@ -4,6 +4,7 @@ Responsibilities: schema introspection, schema embeddings/retrieval and LLM SQL 
 Not here (owned by .NET): end-user auth, rate limiting, executing SQL.
 """
 
+import asyncio
 import logging
 import secrets
 from collections.abc import AsyncIterator
@@ -43,10 +44,12 @@ from opspilot_ai_engine.contracts import (
 )
 from opspilot_ai_engine.errors import EngineError, Stage
 from opspilot_ai_engine.generation import SqlGenerator
-from opspilot_ai_engine.learning import Knowledge, PgKnowledge
+from opspilot_ai_engine.learning import Knowledge, LocalKnowledge
+from opspilot_ai_engine.legacy_import import import_legacy
 from opspilot_ai_engine.retrieval import Embedder, SchemaRetriever, VectorStore
 from opspilot_ai_engine.schema_catalog import SchemaCatalog
 from opspilot_ai_engine.schema_policy import SchemaNotes, SchemaVisibility, split_csv
+from opspilot_ai_engine.state import StateDb
 
 log = logging.getLogger("opspilot_ai_engine")
 
@@ -60,7 +63,7 @@ class Engine:
     knowledge: Knowledge | None = None
 
 
-def build_engine(settings: Settings, pool: AsyncConnectionPool) -> Engine:
+def build_engine(settings: Settings, pool: AsyncConnectionPool, state: StateDb) -> Engine:
     has_fallback = bool(settings.llm_fallback_base_url and settings.llm_fallback_model)
     llm = AsyncOpenAI(
         base_url=settings.llm_base_url,
@@ -109,10 +112,10 @@ def build_engine(settings: Settings, pool: AsyncConnectionPool) -> Engine:
     retriever = SchemaRetriever(
         catalog,
         embedder,
-        VectorStore(pool, settings.embedding_dimensions),
+        VectorStore(state, settings.embedding_dimensions),
         bridges=settings.retrieval_join_bridges,
     )
-    knowledge = PgKnowledge(pool, embedder, settings.embedding_dimensions)
+    knowledge = LocalKnowledge(state, embedder, settings.embedding_dimensions)
     generator = SqlGenerator(
         retriever,
         llm,
@@ -149,7 +152,10 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     )
     # wait=False: start even if PostgreSQL is still booting; /readyz reports DB state.
     await pool.open(wait=False)
-    app.state.engine = build_engine(settings, pool)
+    state = StateDb(settings.state_path)
+    app.state.engine = build_engine(settings, pool, state)
+    # In the background: the engine starts even while the database is still booting (as it always has).
+    legacy = asyncio.create_task(import_legacy(pool, state, settings.embedding_dimensions))
     log.info(
         "AI engine started (llm=%s, fallback=%s, embeddings=%s)",
         settings.llm_model,
@@ -159,7 +165,9 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     try:
         yield
     finally:
+        legacy.cancel()
         await pool.close()
+        state.close()
 
 
 # ── Dependencies ──────────────────────────────────────────────────────────────

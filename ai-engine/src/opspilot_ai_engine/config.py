@@ -77,6 +77,9 @@ class Settings(BaseSettings):
     # 12 values, e.g. Status 0/1/2) taken from the planner statistics, never rows. Personal-data columns,
     # keys and long values are excluded. Switch off to keep even these out of the prompt.
     column_value_hints: bool = True
+    # The engine's own memory (schema index, verified examples, glossary): one SQLite file. Your database is only read.
+    # Keep it on a volume so a restart does not pay for the embeddings again.
+    state_path: str = "opspilot-state.sqlite"
     # Column-name patterns holding secrets (password hashes, tokens, keys, card data): hidden from EVERY client, whatever
     # its CanViewPii. Empty = none.
     secret_columns: str = DEFAULT_SECRET_COLUMNS

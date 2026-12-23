@@ -1,4 +1,5 @@
 using System.Globalization;
+using OpsPilotAI.Features.Query.Models;
 
 namespace OpsPilotAI.Features.Query.Services;
 
@@ -11,10 +12,18 @@ public static class ResultSummarizer
 {
     private const int LabelLength = 40;
 
-    public static string Summarize(IReadOnlyList<object> rows, bool truncated = false, long? totalRows = null)
+    /// <param name="spec">What the model said each column means (see <see cref="ColumnSpec"/>). Where it is silent the
+    /// column name is used as a fallback.</param>
+    public static string Summarize(
+        IReadOnlyList<object> rows, bool truncated = false, long? totalRows = null, IReadOnlyList<ColumnSpec>? spec = null)
     {
+        var roles = (spec ?? []).ToDictionary(c => c.Name, c => c.Role, StringComparer.OrdinalIgnoreCase);
+        bool IsId(string c) => roles.TryGetValue(c, out var r) ? r == "id" : IsIdLike(c);
+        bool IsRate(string c) => roles.TryGetValue(c, out var r) ? r == "rate" : IsAverageLike(c);
+
         if (rows.Count == 0)
-            return "No rows matched.";
+            return "No rows matched. The query ran without error, so either nothing in the data fits it, or a filter value is " +
+                   "written differently from how it is stored. Check the filters in the SQL.";
 
         // A cut-off result is only a part: a sum, an average or a "highest" over it would be presented as a figure
         // about the whole, so none is stated. The row count says what is shown and what exists.
@@ -34,20 +43,20 @@ public static class ResultSummarizer
             return string.Join(", ", columns.Take(4).Select(c => $"{Humanize(c)}: {Clip(Show(data[0][c]))}")) + ".";
 
         var numeric = columns.Where(c => IsNumericColumn(data, c)).ToList();
-        var label = columns.FirstOrDefault(c => !numeric.Contains(c) && IsLabelColumn(data, c));
+        var label = columns.FirstOrDefault(c => !numeric.Contains(c) && IsLabelColumn(data, c) && !(roles.TryGetValue(c, out var role) && role == "id"));
         var head = Rows(data.Count, truncated);
 
         if (numeric.Count == 0)
             return head;
 
-        var measure = numeric.FirstOrDefault(c => !IsIdLike(c) && !IsAverageLike(c))
-            ?? numeric.FirstOrDefault(c => !IsIdLike(c)) ?? numeric[0];
+        var measure = numeric.FirstOrDefault(c => !IsId(c) && !IsRate(c))
+            ?? numeric.FirstOrDefault(c => !IsId(c)) ?? numeric[0];
         var values = data.Select(r => ToDecimal(r[measure])).Where(v => v.HasValue).Select(v => v!.Value).ToList();
         if (values.Count == 0)
             return head;
 
         // A rating, score or rate is not additive: a sum of star ratings means nothing, so only report its average.
-        var summary = IsAverageLike(measure)
+        var summary = IsRate(measure)
             ? $"{head} {Humanize(measure)}: average {Show(Math.Round(values.Average(), 2))}."
             : $"{head} {Humanize(measure)}: sum {Show(values.Sum())}, average {Show(Math.Round(values.Average(), 2))}.";
         if (label is not null && values.Count > 1)

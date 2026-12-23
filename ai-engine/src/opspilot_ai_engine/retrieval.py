@@ -1,5 +1,6 @@
-"""Embeddings + pgvector store + schema retrieval (the "R" in RAG)."""
+"""Embeddings + the schema index + schema retrieval (the "R" in RAG)."""
 
+import asyncio
 import json
 import logging
 import time
@@ -7,20 +8,13 @@ from collections import OrderedDict
 from collections.abc import Collection
 
 from openai import AsyncOpenAI, OpenAIError
-from psycopg import AsyncConnection
-from psycopg import errors as pg_errors
-from psycopg.rows import dict_row
-from psycopg_pool import AsyncConnectionPool
 
 from opspilot_ai_engine.contracts import IndexResult, SchemaMatch
 from opspilot_ai_engine.errors import EngineError, Stage
-from opspilot_ai_engine.schema_catalog import VECTOR_TABLE, SchemaCatalog, bridge_tables
+from opspilot_ai_engine.schema_catalog import SchemaCatalog, bridge_tables
+from opspilot_ai_engine.state import StateDb, best_matches, pack
 
 log = logging.getLogger(__name__)
-
-
-def to_vector_literal(vector: list[float]) -> str:
-    return "[" + ",".join(repr(float(v)) for v in vector) + "]"
 
 
 class Embedder:
@@ -77,127 +71,59 @@ class Embedder:
 
 
 class VectorStore:
-    def __init__(self, pool: AsyncConnectionPool, dimensions: int) -> None:
-        self._pool = pool
+    """The schema index: one embedding per table, kept in the engine's own state file (never in your database)."""
+
+    def __init__(self, state: StateDb, dimensions: int) -> None:
+        self._state = state
         self._dimensions = dimensions
 
     async def ensure_collection(self) -> None:
-        # No ANN index on purpose: a schema catalog holds tens to a few thousand rows, where an
-        # exact scan is fast and always complete. The legacy IVFFlat index (built on an empty
-        # table by the old .NET bootstrap) silently returned too few rows, so drop it.
-        ddl = f"""
-            CREATE EXTENSION IF NOT EXISTS vector;
-            CREATE TABLE IF NOT EXISTS {VECTOR_TABLE} (
-                id          TEXT        PRIMARY KEY,
-                table_name  TEXT        NOT NULL,
-                schema_text TEXT        NOT NULL,
-                embedding   vector({self._dimensions}) NOT NULL,
-                metadata    JSONB,
-                created_at  TIMESTAMPTZ DEFAULT NOW()
-            );
-            DROP INDEX IF EXISTS idx_schema_embeddings_vector;
-            CREATE INDEX IF NOT EXISTS idx_schema_embeddings_table ON {VECTOR_TABLE} (table_name);
-        """
-        async with self._pool.connection() as conn:
-            await self._ensure_pgvector(conn)
-            try:
-                await self._drop_if_dimensions_changed(conn)
-                await conn.execute(ddl)  # type: ignore[arg-type]  # static DDL, no user input
-            except pg_errors.InsufficientPrivilege as exc:
-                raise EngineError(
-                    Stage.SCHEMA_RETRIEVAL,
-                    f"The database user cannot create the '{VECTOR_TABLE}' index table: {exc}. "
-                    "Grant it CREATE on the schema, e.g. GRANT CREATE ON SCHEMA public TO <user>;",
-                    503,
-                ) from exc
-
-    @staticmethod
-    async def _ensure_pgvector(conn: AsyncConnection) -> None:
-        """Your database must have pgvector. Enable it if we can; otherwise say exactly what to do."""
-        cur = await conn.execute(
-            "SELECT installed_version IS NOT NULL FROM pg_available_extensions WHERE name = 'vector'"
+        # Switching embedding models (e.g. local 768-d -> hosted 1536-d) changes the vector size. The index is derived
+        # data that is rebuilt in full right after, so rows of another size are simply dropped.
+        removed = await asyncio.to_thread(
+            self._state.rowcount, "DELETE FROM schema_index WHERE dims != ?", (self._dimensions,)
         )
-        row = await cur.fetchone()
-        if row and row[0]:
-            return  # already enabled
-        available = row is not None
-        try:
-            await conn.execute("CREATE EXTENSION IF NOT EXISTS vector")
-        except pg_errors.Error as exc:
-            await conn.rollback()
-            if not available:
-                hint = (
-                    "pgvector is not installed on this PostgreSQL server. Install it "
-                    "(https://github.com/pgvector/pgvector#installation), then run "
-                    "CREATE EXTENSION vector; in your database."
-                )
-            else:
-                hint = (
-                    "pgvector is installed but not enabled in this database, and this user "
-                    "may not enable it. Run CREATE EXTENSION vector; as a superuser (e.g. in pgAdmin)."
-                )
-            raise EngineError(Stage.SCHEMA_RETRIEVAL, f"{hint} ({exc})", 503) from exc
+        if removed:
+            log.warning("Embedding dimensions changed; dropped %d stale index rows.", removed)
 
-    async def _drop_if_dimensions_changed(self, conn: AsyncConnection) -> None:
-        """Switching embedding models (e.g. local 768-d -> hosted 1536-d) changes the vector
-        size. The table is a derived index that is rebuilt in full right after, so recreate it."""
-        cur = await conn.execute(
-            "SELECT atttypmod FROM pg_attribute WHERE attrelid = to_regclass(%s) "
-            "AND attname = 'embedding'",
-            (VECTOR_TABLE,),
-        )
-        row = await cur.fetchone()
-        if row is not None and row[0] != self._dimensions:
-            log.warning(
-                "Embedding dimensions changed (%s -> %s); recreating %s.",
-                row[0],
-                self._dimensions,
-                VECTOR_TABLE,
-            )
-            await conn.execute(f"DROP TABLE {VECTOR_TABLE}")  # type: ignore[arg-type]
+    async def is_empty(self) -> bool:
+        rows = await asyncio.to_thread(self._state.execute, "SELECT 1 FROM schema_index WHERE dims = ? LIMIT 1", (self._dimensions,))
+        return not rows
 
     async def replace_all(self, rows: list[tuple[str, str, list[float], str]]) -> None:
         """Atomically swap the index contents: (table_name, schema_text, vector, metadata_json)."""
-        async with self._pool.connection() as conn, conn.transaction(), conn.cursor() as cur:
-            await cur.execute(f"DELETE FROM {VECTOR_TABLE}")  # type: ignore[arg-type]
-            await cur.executemany(
-                f"""INSERT INTO {VECTOR_TABLE} (id, table_name, schema_text, embedding, metadata)
-                    VALUES (%s, %s, %s, %s::vector, %s::jsonb)""",  # type: ignore[arg-type]
-                [
-                    (name, name, text, to_vector_literal(vec), meta)
-                    for name, text, vec, meta in rows
-                ],
-            )
+        await asyncio.to_thread(
+            self._state.transaction,
+            [
+                ("DELETE FROM schema_index", []),
+                (
+                    "INSERT INTO schema_index (table_name, schema_text, embedding, dims, metadata) VALUES (?, ?, ?, ?, ?)",
+                    [(name, text, pack(vec), len(vec), meta) for name, text, vec, meta in rows],
+                ),
+            ],
+        )
 
     async def search(
         self, vector: list[float], top_k: int, tables: Collection[str] | None = None
     ) -> list[SchemaMatch]:
-        # The table filter is applied inside the query, before LIMIT, so a caller that may only
-        # see a few tables still gets their best matches instead of an empty top-k.
-        sql = f"""
-            SELECT table_name, schema_text, 1 - (embedding <=> %(v)s::vector) AS score
-            FROM {VECTOR_TABLE}
-            WHERE (%(t)s::text[] IS NULL OR table_name = ANY(%(t)s::text[]))
-            ORDER BY embedding <=> %(v)s::vector
-            LIMIT %(k)s
-        """
-        try:
-            async with self._pool.connection() as conn, conn.cursor(row_factory=dict_row) as cur:
-                await cur.execute(  # type: ignore[arg-type]
-                    sql,
-                    {
-                        "v": to_vector_literal(vector),
-                        "k": top_k,
-                        "t": None if tables is None else list(tables),
-                    },
-                )
-                rows = await cur.fetchall()
-        except pg_errors.UndefinedTable:
-            log.warning(
-                "Vector table '%s' does not exist yet; index has not been built.", VECTOR_TABLE
-            )
+        # The table filter is applied before the cut to top-k, so a caller that may only see a few tables still gets
+        # their best matches instead of an empty list.
+        if len(vector) != self._dimensions:
             return []
-        return [SchemaMatch(**row) for row in rows]
+        rows = await asyncio.to_thread(
+            self._state.execute,
+            "SELECT table_name, schema_text, embedding FROM schema_index WHERE dims = ?",
+            (self._dimensions,),
+        )
+        if not rows:
+            log.warning("The schema index is empty; it has not been built yet.")
+            return []
+        texts = {r["table_name"]: r["schema_text"] for r in rows}
+        best = best_matches(
+            vector, ((r["table_name"], r["embedding"]) for r in rows), top_k,
+            None if tables is None else set(tables),
+        )
+        return [SchemaMatch(table_name=name, schema_text=texts[name], score=score) for name, score in best]
 
 
 class SchemaRetriever:
@@ -211,6 +137,7 @@ class SchemaRetriever:
         self._catalog = catalog
         self._embedder = embedder
         self._store = store
+        self._index_lock = asyncio.Lock()
         # How many join-path "bridge" tables may be added to the similarity results (0 = none).
         self._bridges = bridges
 
@@ -256,6 +183,7 @@ class SchemaRetriever:
 
         ``bridges`` defaults to the retriever's setting; 0 gives the plain similarity ranking.
         """
+        await self._ensure_index()
         vector = await self._embedder.embed_one(question)
         matches = await self._store.search(vector, top_k, tables)
         extra = self._bridges if bridges is None else bridges
@@ -263,6 +191,15 @@ class SchemaRetriever:
             matches = await self._with_bridges(matches, tables, extra)
         log.info("Retrieved %d schema entries (top_k=%d)", len(matches), top_k)
         return matches
+
+    async def _ensure_index(self) -> None:
+        """The first question after an install (or a change of embedding model) builds the index itself."""
+        if not await self._store.is_empty():
+            return
+        async with self._index_lock:
+            if await self._store.is_empty():
+                log.info("No schema index yet: building it now")
+                await self.rebuild_index()
 
     async def _with_bridges(
         self, matches: list[SchemaMatch], tables: Collection[str] | None, limit: int

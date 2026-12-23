@@ -25,11 +25,11 @@ OpsPilotAI is split into two services with a hard boundary between **trust** and
              X-Api-Key                       X-Engine-Key (service secret)
  Client ───────────────▶  OpsPilotAI (.NET 10)  ───────────────────────▶  opspilot-ai-engine (Python / FastAPI)
                           ├─ Authentication (API keys)                    ├─ Schema introspection + relationship graph
-                          ├─ Rate limiting (per client)                   ├─ Embeddings + pgvector retrieval
+                          ├─ Rate limiting (per client)                   ├─ Embeddings + schema retrieval
                           ├─ SQL validation (2nd line)                    ├─ Prompt building
                           └─ READ ONLY execution ──┐                      └─ LLM generation + self-correction
                                                    ▼                                 │
-                                              PostgreSQL ◀── information_schema + schema_embeddings ┘
+                                              PostgreSQL ◀── information_schema (read only) ───────┘
 ```
 
 | Concern | Owner | Why |
@@ -49,7 +49,7 @@ The engine lives in this repository under **[`ai-engine/`](ai-engine/)** (see it
 - **Clarifying questions**: low-confidence or ambiguous questions return a clarification question instead of a guess
 - **Self-correcting generation**: unsafe or invalid drafts are fed back to the model with the reason, then retried
 - **Schema Intelligence**: tables, columns, FKs and inferred `*_id` relationships turned into AI-readable semantic documents
-- **Vector-Based Retrieval**: pgvector cosine similarity finds the most relevant tables for any question
+- **Vector-Based Retrieval**: cosine similarity over the schema finds the most relevant tables for any question
 - **Defence-in-depth execution**: keyword/statement validation, enforced `LIMIT`, `READ ONLY` transaction, `statement_timeout`, hard row cap
 - **API-key authentication** and **per-client rate limiting** (stricter policy for LLM-backed endpoints)
 - **Resilient HTTP**: Polly retry, timeout and circuit breaker on the gateway → engine call
@@ -68,7 +68,7 @@ The engine lives in this repository under **[`ai-engine/`](ai-engine/)** (see it
 |-----------|------------|
 | Gateway | .NET 10 ASP.NET Core Web API |
 | AI engine | Python 3.12, FastAPI, OpenAI SDK, psycopg 3 ([ai-engine/](ai-engine/)) |
-| Database | Your existing PostgreSQL database, with the pgvector extension enabled |
+| Database | Your existing PostgreSQL database. Read only: nothing is installed or created in it |
 | LLM | Any OpenAI-compatible chat API: local (Qwen2.5-Coder via llama.cpp) or hosted (OpenAI, Gemini) |
 | Embeddings | Any OpenAI-compatible embeddings API, e.g. `nomic-embed-text` (768), `text-embedding-3-small` (1536), `gemini-embedding-2` (3072) |
 | Data access (gateway) | Dapper + Npgsql |
@@ -136,7 +136,7 @@ OpsPilotAI/
 | .NET SDK | 10.0+ |
 | Python + [uv](https://docs.astral.sh/uv/) | 3.12+ (for running the engine outside Docker) |
 | Docker + Docker Compose | Latest |
-| PostgreSQL | Your existing database, with [pgvector](https://github.com/pgvector/pgvector) available |
+| PostgreSQL | Your existing database (a read-only login is enough) |
 | LLM + embeddings | A local OpenAI-compatible server (llama.cpp, Ollama, vLLM) or a hosted API key (OpenAI, Gemini) |
 
 Both services live in this repository: the .NET gateway at the root and the Python engine in [`ai-engine/`](ai-engine/).
@@ -161,15 +161,9 @@ TARGET_DB_SSLMODE=prefer              # require for most hosted servers
 | In another Docker container on this machine | `host.docker.internal` | the port it publishes, e.g. `5433` |
 | On a server / hosted | its hostname or IP | its port |
 
-**pgvector.** OpsPilot stores a small index in your database and needs the pgvector extension for it. Getting it takes two steps:
+**What OpsPilot changes in your database: nothing.** It needs no extension and creates no table; a read-only login is enough, and generated SQL runs inside a `READ ONLY` transaction. What the engine derives or is taught (the index of your schema, verified examples, learned definitions) lives in its own small file (`STATE_PATH`, a Docker volume in Compose), so it is never stored in your database. The first question after an install builds the index by itself.
 
-1. **Installed on the server.** pgvector must exist where PostgreSQL runs. A database connection can't install it.
-   - Docker: use the `pgvector/pgvector:pgNN` image instead of `postgres:NN` (same major version, same data volume; your data is kept).
-   - Windows / Linux install: [pgvector installation](https://github.com/pgvector/pgvector#installation).
-   - Hosted (AWS RDS, Azure, Supabase, Neon): already available.
-2. **Enabled in your database.** OpsPilot runs `CREATE EXTENSION IF NOT EXISTS vector` itself when it builds the index, if the user is allowed to (e.g. `postgres`). Otherwise run it once yourself, as an admin, in pgAdmin.
-
-**What OpsPilot changes in your database:** it adds one table, `schema_embeddings`, with a description and embedding of each of your tables. It never changes your own tables, and generated SQL runs inside a `READ ONLY` transaction.
+*Upgrading from an earlier version:* it kept two tables of what it had learned (`verified_examples`, `learned_glossary`) and an index table (`schema_embeddings`) inside your database. On first start the engine copies the learned examples and definitions into its own file (read only) and leaves the old tables alone; drop them yourself when you like, together with `schema_embeddings`.
 
 **Database installed on this machine:** PostgreSQL must accept connections from Docker. Set `listen_addresses = '*'` in `postgresql.conf`, add a `host` line for your database in `pg_hba.conf`, and restart PostgreSQL.
 
@@ -177,9 +171,9 @@ TARGET_DB_SSLMODE=prefer              # require for most hosted servers
 
 If your database is on Windows (pgAdmin) and you want it in Docker instead:
 
-1. Start a PostgreSQL server with pgvector (use your PostgreSQL major version; check with `SELECT version();`):
+1. Start a PostgreSQL server (use your PostgreSQL major version; check with `SELECT version();`):
    ```powershell
-   docker run -d --name mydb -e POSTGRES_PASSWORD=mypass -p 5433:5432 -v mydb_data:/var/lib/postgresql/data pgvector/pgvector:pg17
+   docker run -d --name mydb -e POSTGRES_PASSWORD=mypass -p 5433:5432 -v mydb_data:/var/lib/postgresql/data postgres:17
    ```
 2. In pgAdmin, back up your database (**Backup...**, format **Custom**).
 3. Register the new server in pgAdmin (`localhost`, port `5433`, user `postgres`), create a database, then **Restore...** the backup into it with **Do not save Owner** enabled.
@@ -358,7 +352,7 @@ GRANT USAGE ON SCHEMA public TO opspilot_reader;
 GRANT SELECT ON ALL TABLES IN SCHEMA public TO opspilot_reader;   -- or only the allowed tables
 ```
 
-The engine needs a separate role that can create `schema_embeddings`.
+The AI engine only reads your database as well, so the same read-only role serves both services (in Docker, `QUERY_DB_USER` is used by both).
 
 ### Audit log
 
@@ -479,7 +473,7 @@ User Question ──▶ [.NET] authenticate (X-Api-Key) ─▶ rate limit (per c
     │
     ▼
 [1] Generate SQL              IAiEngineClient → POST /v1/sql/generate (Python)
-    │   ├─ embed question, pgvector top-K tables
+    │   ├─ embed question, top-K tables by cosine similarity
     │   ├─ build prompt with schema context + rules
     │   ├─ LLM → structured JSON {sql_query, tables_used, confidence_score, clarification_*}
     │   └─ reject unsafe / low-confidence / unknown-table drafts → retry with feedback
@@ -517,7 +511,7 @@ Failures map to clear status codes, and no stack trace leaks in production:
 | Validation on both sides + `READ ONLY` transaction | A missed keyword (e.g. `nextval()`) is still stopped by PostgreSQL |
 | Structured LLM output with self-correction | Fewer failed requests; explicit confidence and clarification signals |
 | RAG architecture | Keeps LLM prompts small and focused: only relevant tables included |
-| pgvector for embeddings | No extra infrastructure; everything stays in PostgreSQL |
+| The engine keeps its own state in a local SQLite file | Your database stays read only: no extension, no table of ours in it. At a few thousand tables an exact cosine scan takes milliseconds |
 | `IOptions<T>` + `ValidateOnStart` | Bad configuration fails at startup, not at first request |
 | `PipelineException` + 422 | Clear user-facing errors without exposing internals |
 | Polly resilience on the engine client | Retries, per-attempt timeout and circuit breaker; `HttpClient.Timeout` disabled so retries aren't cut off |
@@ -536,13 +530,10 @@ Failures map to clear status codes, and no stack trace leaks in production:
 - `AiEngine:ApiKey` (gateway) and `ENGINE_API_KEY` (engine) differ.
 
 **`422` "No relevant schema could be found"**
-- Run `POST /diagnostics/populate-vector-db` first; the index is empty on a fresh install.
+- The index is built by the first question. If it keeps failing, `POST /diagnostics/populate-vector-db` shows why (usually the embedding API key or model).
 
-**Index build fails: "pgvector is not installed on this PostgreSQL server"**
-- pgvector is missing on the server itself. See [Your database](#your-database): for Docker, switch the image to `pgvector/pgvector:pgNN`.
-
-**Index build fails: "pgvector is installed but not enabled"**
-- Run `CREATE EXTENSION vector;` once in your database as an admin user.
+**Answers got worse after you changed `EMBEDDING_MODEL` or `EMBEDDING_DIMENSIONS`**
+- Embeddings of two models cannot be compared. The schema index rebuilds itself, but earlier verified examples were embedded with the old model and are ignored until they are re-taught.
 
 **Engine can't connect to a database on this machine**
 - Use `TARGET_DB_HOST=host.docker.internal`, not `localhost` (inside a container, `localhost` is the container).

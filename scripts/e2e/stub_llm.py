@@ -44,7 +44,8 @@ def completion(scenarios: dict, messages: list[dict]) -> dict:
             body = {"sql_query": step["sql"], "tables_used": step.get("tables", ["Bookings"]),
                     "confidence_score": 0.95, "clarification_needed": False, "clarification_question": "",
                     "presentation": step.get("presentation", "auto"), "intent": step.get("intent", "data"),
-                    "assumptions": step.get("assumptions", []), "refusal_reason": step.get("refusal_reason", ""), "growth_factor": step.get("growth_factor", 1)}
+                    "assumptions": step.get("assumptions", []), "refusal_reason": step.get("refusal_reason", ""), "growth_factor": step.get("growth_factor", 1),
+                    "columns": step.get("columns", [])}
     return {"id": "stub", "object": "chat.completion", "created": 0, "model": "stub",
             "choices": [{"index": 0, "finish_reason": "stop",
                          "message": {"role": "assistant", "content": json.dumps(body)}}]}

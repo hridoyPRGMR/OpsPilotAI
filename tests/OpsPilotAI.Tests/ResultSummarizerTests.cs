@@ -1,3 +1,4 @@
+using OpsPilotAI.Features.Query.Models;
 using OpsPilotAI.Features.Query.Services;
 using Xunit;
 
@@ -26,8 +27,11 @@ public class ResultSummarizerTests
     }
 
     [Fact]
-    public void An_empty_result_says_so() =>
-        Assert.Equal("No rows matched.", ResultSummarizer.Summarize([]));
+    public void An_empty_result_says_so_and_what_to_check()
+    {
+        Assert.StartsWith("No rows matched.", ResultSummarizer.Summarize([]));
+        Assert.Contains("Check the filters", ResultSummarizer.Summarize([]));
+    }
 
     [Fact]
     public void A_single_value_is_stated_with_its_column()
@@ -106,5 +110,39 @@ public class ResultSummarizerTests
     {
         var rows = Rows(Row(("name", "a")), Row(("name", "b")));
         Assert.Equal("2 rows.", ResultSummarizer.Summarize(rows));
+    }
+    [Fact]
+    public void A_column_the_model_calls_a_total_is_summed_even_if_its_name_sounds_like_a_rating()
+    {
+        var rows = new List<object>
+        {
+            new Dictionary<string, object?> { ["Tier"] = "gold", ["Score"] = 30 },
+            new Dictionary<string, object?> { ["Tier"] = "silver", ["Score"] = 10 },
+        };
+        Assert.DoesNotContain("sum", ResultSummarizer.Summarize(rows));  // without a declaration the name says "score": average only
+        var spec = new[] { new ColumnSpec("Tier", "label"), new ColumnSpec("Score", "total", "count") };
+        Assert.Contains("sum 40", ResultSummarizer.Summarize(rows, spec: spec));
+    }
+
+    [Fact]
+    public void A_column_the_model_calls_a_rate_is_never_summed()
+    {
+        var rows = new List<object>
+        {
+            new Dictionary<string, object?> { ["Tier"] = "gold", ["Points"] = 30 },
+            new Dictionary<string, object?> { ["Tier"] = "silver", ["Points"] = 10 },
+        };
+        var summary = ResultSummarizer.Summarize(rows, spec: [new ColumnSpec("points", "rate")]);
+        Assert.Contains("average 20", summary);
+        Assert.DoesNotContain("sum", summary);
+    }
+
+    [Fact]
+    public void Column_descriptions_are_matched_to_real_columns_and_invented_ones_dropped()
+    {
+        var rows = new List<object> { new Dictionary<string, object?> { ["Tier"] = "gold", ["Points"] = 30 } };
+        var aligned = ColumnSpecs.Align(rows, [new ColumnSpec("points", "rate"), new ColumnSpec("ghost", "total")]);
+        Assert.Equal([new ColumnSpec("Points", "rate")], aligned);
+        Assert.Empty(ColumnSpecs.Align(rows, null));
     }
 }

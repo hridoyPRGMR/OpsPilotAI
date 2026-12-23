@@ -25,8 +25,8 @@ services:
         host=${TARGET_DB_HOST:-host.docker.internal}
         port=${TARGET_DB_PORT:-5432}
         dbname=${TARGET_DB_NAME:?Set TARGET_DB_NAME in .env}
-        user=${TARGET_DB_USER:?Set TARGET_DB_USER in .env}
-        password=${TARGET_DB_PASSWORD:?Set TARGET_DB_PASSWORD in .env}
+        user=${QUERY_DB_USER:-${TARGET_DB_USER:?Set TARGET_DB_USER in .env}}
+        password=${QUERY_DB_PASSWORD:-${TARGET_DB_PASSWORD:?Set TARGET_DB_PASSWORD in .env}}
         sslmode=${TARGET_DB_SSLMODE:-prefer}
       DB_SCHEMA:          "${TARGET_DB_SCHEMA:-public}"
       # Local servers by default; point these at any hosted OpenAI-compatible API instead.
@@ -53,8 +53,11 @@ services:
       # Business descriptions and a glossary, e.g. SCHEMA_NOTES_FILE=/app/config/schema-notes.json
       SCHEMA_NOTES_FILE:    "${SCHEMA_NOTES_FILE:-}"
       RETRIEVAL_JOIN_BRIDGES: "${RETRIEVAL_JOIN_BRIDGES:-3}"
+      # The engine's own memory (schema index, verified examples, glossary). Your database is only read.
+      STATE_PATH:           /data/state.sqlite
     volumes:
       - ./config:/app/config:ro
+      - engine-state:/data
     extra_hosts:
       - "host.docker.internal:host-gateway"
     expose:
@@ -74,7 +77,7 @@ services:
       OpenApi__Enabled: "${ENABLE_API_DOCS:-true}"
       # The gateway runs the generated SQL, so give it a read-only user (QUERY_DB_USER). It defaults
       # to the TARGET_DB_* user, which works but is flagged in the logs and in /healthz if it is
-      # a superuser or can write. The AI engine keeps TARGET_DB_USER: it needs CREATE for its index table.
+      # a superuser or can write. The AI engine uses the same user: it only reads your database too.
       ConnectionStrings__DefaultConnection: >-
         Host=${TARGET_DB_HOST:-host.docker.internal};
         Port=${TARGET_DB_PORT:-5432};
@@ -113,3 +116,4 @@ services:
 volumes:
   app-logs:
   app-data:
+  engine-state:
