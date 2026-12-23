@@ -6,6 +6,8 @@ test states a property the guard must have, not how a particular parser gets the
 
 import pytest
 
+from opspilot_ai_engine.dialects.mssql import MsSqlDialect
+from opspilot_ai_engine.dialects.mysql import MySqlDialect
 from opspilot_ai_engine.dialects.postgres import PostgresDialect
 from opspilot_ai_engine.dialects.sqlite import SqliteDialect
 from opspilot_ai_engine.sql_safety import MASK, SqlPolicy, UnsafeSqlError
@@ -17,9 +19,19 @@ TABLES = {
 }
 
 
-@pytest.fixture(params=["postgresql", "sqlite"])
+def make_dialect(name: str):  # noqa: ANN201
+    if name == "postgresql":
+        return PostgresDialect("postgresql://never-used/none")
+    if name == "mysql":
+        return MySqlDialect("mysql://nobody:none@never-used:3306/appdb")
+    if name == "sqlserver":
+        return MsSqlDialect("mssql://nobody:none@never-used:1433/appdb")
+    return SqliteDialect(":memory:")
+
+
+@pytest.fixture(params=["postgresql", "mysql", "sqlserver", "sqlite"])
 def dialect(request):  # noqa: ANN001, ANN201
-    return PostgresDialect("postgresql://never-used/none") if request.param == "postgresql" else SqliteDialect(":memory:")
+    return make_dialect(request.param)
 
 
 def policy(dialect, *, protected=(), tables=None, hidden=None):  # noqa: ANN001, ANN201
@@ -97,7 +109,9 @@ def test_tables_outside_the_policy_are_refused(dialect, sql: str) -> None:
 
 
 def test_system_catalogs_are_never_visible(dialect) -> None:  # noqa: ANN001
-    probe = "SELECT * FROM pg_authid" if dialect.name == "postgresql" else "SELECT * FROM sqlite_master"
+    probe = {"postgresql": "SELECT * FROM pg_authid", "mysql": "SELECT * FROM mysql.user", "sqlserver": "SELECT * FROM sys.sql_logins"}.get(
+        dialect.name, "SELECT * FROM sqlite_master"
+    )
     with pytest.raises(UnsafeSqlError):
         dialect.enforce(probe, policy(dialect))
 

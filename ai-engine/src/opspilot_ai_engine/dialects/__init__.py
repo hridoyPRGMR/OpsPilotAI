@@ -2,7 +2,7 @@
 
 from opspilot_ai_engine.dialects.base import Dialect
 
-SUPPORTED = ("postgresql", "sqlite")
+SUPPORTED = ("postgresql", "mysql", "sqlserver", "sqlite")
 
 
 def create_dialect(
@@ -13,6 +13,14 @@ def create_dialect(
         from opspilot_ai_engine.dialects.postgres import PostgresDialect
 
         return PostgresDialect(url, pool_min=pool_min, pool_max=pool_max)
+    if key in ("mysql", "mariadb"):
+        from opspilot_ai_engine.dialects.mysql import MySqlDialect
+
+        return MySqlDialect(url, pool_min=pool_min, pool_max=pool_max)
+    if key in ("sqlserver", "mssql", "sql_server"):
+        from opspilot_ai_engine.dialects.mssql import MsSqlDialect
+
+        return MsSqlDialect(url, pool_min=pool_min, pool_max=pool_max)
     if key in ("sqlite", "sqlite3"):
         from opspilot_ai_engine.dialects.sqlite import SqliteDialect
 

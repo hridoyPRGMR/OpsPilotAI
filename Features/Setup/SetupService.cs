@@ -17,7 +17,7 @@ public sealed class SetupService(IDatabaseInspector inspector, ISetupGuide guide
         try { status = await engine.SetupStatusAsync(cancellationToken); }
         catch (Exception ex) when (ex is not OperationCanceledException) { }
 
-        var schema = status?.SchemaName ?? "public";
+        var schema = status?.SchemaName ?? guide.DefaultSchema(null);
 
         checks.Add(db.Reachable
             ? new("database", "The app can reach your database", "ok", guide.Connected(db))
@@ -75,7 +75,7 @@ public sealed class SetupService(IDatabaseInspector inspector, ISetupGuide guide
     {
         if (!guide.TryParse(request.Connection, out var parts, out var error))
             return (false, error, null);
-        var schema = string.IsNullOrWhiteSpace(request.Schema) ? "public" : request.Schema.Trim();
+        var schema = string.IsNullOrWhiteSpace(request.Schema) ? guide.DefaultSchema(parts) : request.Schema.Trim();
         var inspection = await inspector.TestAsync(parts, schema, cancellationToken);
 
         var notes = new List<string>();

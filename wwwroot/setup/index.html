@@ -109,7 +109,7 @@
         <input id="conn" type="password" spellcheck="false" autocomplete="off" placeholder="postgresql://user:password@host:5432/database" required>
       </label>
       <div class="row2">
-        <label>Schema <input id="schema" class="schema" value="public" spellcheck="false" autocomplete="off"></label>
+        <label id="schema-label">Schema <input id="schema" class="schema" value="public" spellcheck="false" autocomplete="off"></label>
         <button class="ghost primary" id="test-btn" type="submit">Test connection</button>
       </div>
     </form>
@@ -164,7 +164,23 @@ async function load() {
     body.ready ? h("a", { class: "ghost primary", href: "../chat/" }, "Ask a question") : null));
   $("checks").replaceChildren(...body.checks.map(checkRow));
   // A data file takes uploads and has no connection to test; a database server is the other way round.
+  applyDialect(body.dialect);
   $("files").hidden = !body.acceptsFiles; $("checks-title").hidden = !body.acceptsFiles; $("conn-section").hidden = !!body.acceptsFiles;
+}
+
+// What the connection test says depends on which database engine the gateway is set up for.
+const DIALECTS = {
+  postgresql: { label: "PostgreSQL", placeholder: "postgresql://user:password@host:5432/database", schema: "public" },
+  mysql: { label: "MySQL", placeholder: "mysql://user:password@host:3306/database", schema: "" },
+  sqlserver: { label: "SQL Server", placeholder: "Server=host,1433;Database=name;User Id=user;Password=…", schema: "dbo" },
+};
+let dialect = DIALECTS.postgresql;
+function applyDialect(name) {
+  dialect = DIALECTS[name] || DIALECTS.postgresql;
+  $("conn").placeholder = dialect.placeholder;
+  $("schema").value = dialect.schema;
+  // MySQL has no schemas apart from the database itself, so the box would only confuse.
+  $("schema-label").hidden = name === "mysql";
 }
 
 function stat(value, label) { return h("div", { class: "stat" }, h("b", null, value), h("small", null, label)); }
@@ -181,7 +197,7 @@ $("test-form").addEventListener("submit", async e => {
       parts.push(h("div", { class: "err" }, body.error || "It could not connect."));
     } else {
       parts.push(h("div", { class: "stats" }, stat("Connected", "as " + body.user), stat(body.tables + " table" + (body.tables === 1 ? "" : "s"), "in this schema"),
-        stat("PostgreSQL " + (body.serverVersion || "").split(" ")[0], "server")));
+        stat(dialect.label + " " + (body.serverVersion || "").split(" ")[0], "server")));
       if (body.privilegeFindings.length)
         parts.push(h("div", { class: "note" }, icon("triangle-alert"), h("span", null, `This user ${body.privilegeFindings.join("; ")}. It would work, but a login that can only read is the strongest safeguard: create one with the SQL below.`)));
     }

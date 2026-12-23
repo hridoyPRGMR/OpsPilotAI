@@ -2,7 +2,7 @@
 
 ## About This Project
 
-**OpsPilotAI** is a production-grade Text-to-SQL platform that converts natural language questions into executable SQL queries using AI. You point it at **your existing PostgreSQL database**, and it answers questions about it. It uses a Retrieval-Augmented Generation (RAG) pipeline backed by pgvector for semantic schema retrieval, and any OpenAI-compatible LLM for inference: a local server (llama.cpp, Ollama) or a hosted API (OpenAI, Google Gemini).
+**OpsPilotAI** is a production-grade Text-to-SQL platform that converts natural language questions into executable SQL queries using AI. You point it at **your existing database** (PostgreSQL, MySQL, SQL Server, or a SQLite / CSV / Excel file), and it answers questions about it. It uses a Retrieval-Augmented Generation (RAG) pipeline backed by pgvector for semantic schema retrieval, and any OpenAI-compatible LLM for inference: a local server (llama.cpp, Ollama) or a hosted API (OpenAI, Google Gemini).
 
 <img width="1130" height="700" alt="screenshot" src="https://github.com/user-attachments/assets/d087659e-0a65-4930-be7d-bdf50bc374da" />
 
@@ -262,7 +262,7 @@ Current limits: each question is independent (no follow-ups like "and for Canada
 
 ### Database dialect
 
-`DB_DIALECT` (`postgresql`, the default, or `sqlite`) says which database engine you have. It is read by both services (`Database:Dialect` in the gateway, `DB_DIALECT` in the engine; Docker Compose sets both from the one value). Everything that depends on the engine (the driver, the SQL guard, read-only execution, privilege checks, schema introspection, `EXPLAIN`, the setup assistant's wording) sits behind one interface in each service, and tests fail if a driver or a catalog query appears anywhere else. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#dialects) for how a new database is added.
+`DB_DIALECT` (`postgresql`, the default, `mysql`, `sqlserver` or `sqlite`) says which database engine you have. It is read by both services (`Database:Dialect` in the gateway, `DB_DIALECT` in the engine; Docker Compose sets both from the one value). Everything that depends on the engine (the driver, the SQL guard, read-only execution, privilege checks, schema introspection, `EXPLAIN`, the setup assistant's wording) sits behind one interface in each service, and tests fail if a driver or a catalog query appears anywhere else. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#dialects) for how a new database is added.
 
 ### No database? Use a file
 
@@ -276,6 +276,34 @@ FILE_IMPORT=true
 ```
 
 Open **/setup/**, drop the file in the **Add your data** box and ask questions straight away. Each file becomes a table (each sheet of an Excel file becomes one, named after the file); integers, decimals, dates and text are recognised, so sums, averages and months work. Up to 50 MB (`FILE_IMPORT_MAX_MB`), 1 000 000 rows and 200 columns per file; old `.xls` files must be saved as `.xlsx` or CSV first. An upload is all-or-nothing, and a table that already exists is replaced only after you confirm. Uploading is for operator keys only, the data stays in a Docker volume on your server, and the language model sees column names, never rows. Personal-data masking, the table list per client and the read-only guards work exactly as with PostgreSQL. To ask about a SQLite file you already own instead, leave `FILE_IMPORT` off and mount the file read-only into both services: it is never written.
+
+### MySQL or SQL Server
+
+Both work the same way as PostgreSQL from the user's side (questions, masking, table lists, charts, the setup page). Because `TARGET_DB_*` only builds PostgreSQL connections, you describe the connection twice in `.env`, once as a URL for the AI engine and once as an ADO-style string for the app (the Setup page prints both for you):
+
+```
+# MySQL 8
+DB_DIALECT=mysql
+DATABASE_URL=mysql://opspilot_reader:password@host.docker.internal:3306/yourdb
+GATEWAY_DB_CONNECTION=Server=host.docker.internal;Port=3306;Database=yourdb;User ID=opspilot_reader;Password=password;SslMode=Preferred
+
+# SQL Server 2019 or later
+DB_DIALECT=sqlserver
+DATABASE_URL=mssql://opspilot_reader:password@host.docker.internal:1433/yourdb
+GATEWAY_DB_CONNECTION=Server=host.docker.internal,1433;Database=yourdb;User Id=opspilot_reader;Password=password;Encrypt=True;TrustServerCertificate=True
+```
+
+Use a login that can only read. For MySQL that is `GRANT SELECT ON yourdb.*`; for SQL Server it is `db_datareader` (plus `GRANT SHOWPLAN` if you want the "is this search optimized?" plans). The Setup page checks the login and prints the statements. What differs from PostgreSQL, honestly:
+
+| | PostgreSQL | MySQL | SQL Server |
+|---|---|---|---|
+| Read-only execution | `READ ONLY` transaction | `START TRANSACTION READ ONLY` + `max_execution_time` | **No read-only transaction exists.** Every query runs in a transaction that is always rolled back; the login being a plain reader is the real barrier |
+| Engine SQL guard | PostgreSQL's own parser (pglast) | sqlglot, plus refusal of text MySQL reads differently from a parser (`/*! */` comments, `--x`) | sqlglot, plus refusal of nested comments; statements need no `;` in T-SQL, so the gateway also scans keywords anywhere |
+| Per-client `DbRole` | `SET LOCAL ROLE` | not used: a client with a role is refused, use its table list | not used: same |
+| Column value hints | planner statistics | `ENUM` members, histograms, small tables read once | small tables read once |
+| Health and "is it optimized?" | statistics views, `EXPLAIN` | `information_schema`, `EXPLAIN FORMAT=JSON` | catalog views, `SET SHOWPLAN_XML` (needs `SHOWPLAN`) |
+
+The model never sees rows in any of them, and personal-data masking, hidden columns and per-client table lists are enforced by the same guard code on every database. MariaDB is expected to work with `DB_DIALECT=mysql` but is not tested.
 
 ### Setup assistant
 
@@ -344,13 +372,13 @@ Every entry in `Authentication:ApiKeys` is a client with its own limits:
 - **AllowedTables**: empty means every table the engine exposes. A listed client can neither retrieve, see (`/schema/tables`) nor query other tables. Bulk schema routes and `/diagnostics/*` are operator-only (unrestricted clients).
 - **CanViewPii** (default `false`): personal columns (`email`, `phone`, `password`, `ssn`, `card_number`, `token`, ... see `PII_COLUMNS`) come back as `***`. This also covers `SELECT *`, aliases and aggregates; filtering, joining or sorting on a protected column is refused rather than leaking through side channels. `count()` and `GROUP BY` stay allowed. The response lists `maskedColumns`, and the chat shows "Personal data hidden".
 - **CanCurate** (default `false`): thumbs-up answers and corrections become verified examples and definitions can be saved. It changes answers for everyone, so give it only to operators.
-- **DbRole**: the query runs as that PostgreSQL role (`SET LOCAL ROLE`), so the database itself refuses anything the role may not read. Treat it as defence in depth: the validators are what block `set_config('role', ...)`-style escapes.
+- **DbRole** (PostgreSQL only): the query runs as that PostgreSQL role (`SET LOCAL ROLE`), so the database itself refuses anything the role may not read. On MySQL and SQL Server a client with a `DbRole` is refused rather than silently run without it; limit those clients with `AllowedTables`. Treat it as defence in depth: the validators are what block `set_config('role', ...)`-style escapes.
 
 ### Layers (outermost first)
 
 1. **Engine guard**: a real PostgreSQL parser (pglast) accepts exactly one `SELECT`; rejects DML anywhere (incl. writable CTEs), `SELECT INTO`, `FOR UPDATE`, and dangerous functions (`pg_*` except a safe list, `lo_*`, `dblink*`, `query_to_xml`, `set_config`, `nextval`, ...); enforces the table allowlist and PII rules. Violations go back to the model for self-correction.
 2. **Gateway validator**: re-checks the SQL after blanking literals, comments and quoted identifiers.
-3. **Execution**: `READ ONLY` transaction, `statement_timeout`, hard row cap, optional `DbRole`.
+3. **Execution**: `READ ONLY` transaction (SQL Server: a transaction that is always rolled back, because it has no read-only mode), a statement time limit, hard row cap, optional `DbRole` (PostgreSQL).
 4. **Result masker**: last line of defence, masks protected columns by name glob.
 
 ### Engine-wide policy (engine environment)

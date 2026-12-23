@@ -22,7 +22,7 @@ A change that does not touch these things (a bug fix, a copy change, a new test)
 ## Rules that must not be weakened
 
 - The model never sees user data, and the gateway never calls a model.
-- SQL is checked twice (engine parser guard, gateway validator) and runs in a `READ ONLY` transaction. Never loosen one because the other exists.
+- SQL is checked twice (engine parser guard, gateway validator) and runs in a `READ ONLY` transaction. Never loosen one because the other exists. SQL Server has no read-only transaction: there the query runs in a transaction that is always rolled back, and the login must be a plain reader. Never weaken either.
 - Personal data is masked by default (`CanViewPii` false). New clients are restricted unless configured otherwise.
 - Result rows are never written to logs. The audit log lists tables from the parser, not from retrieval.
 - Never print or commit API keys. `.env` is ignored; `.env.example` holds only placeholders.

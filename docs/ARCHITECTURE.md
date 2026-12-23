@@ -2,7 +2,7 @@
 
 How OpsPilotAI works, drawn so it can be read at a glance. The diagrams are [Mermaid](https://mermaid.js.org/): GitHub, VS Code (Markdown preview with a Mermaid extension) and most Markdown viewers render them. **Keep this file in step with the code** (see [AGENTS.md](../AGENTS.md)).
 
-_Last reviewed against the code: Milestone 3 plus chart intent, follow-up detection, database health analysis, query-plan analysis, honest answers (truncation, assumptions, refusals), column value hints, one-shot SQL repair, starter questions, a real-model benchmark, always-hidden secret columns and model-declared column meanings the engine keeping its own state outside your database the operator-only setup assistant and the dialect boundary around everything database specific the SQLite dialect and CSV / Excel upload._
+_Last reviewed against the code: Milestone 3 plus chart intent, follow-up detection, database health analysis, query-plan analysis, honest answers (truncation, assumptions, refusals), column value hints, one-shot SQL repair, starter questions, a real-model benchmark, always-hidden secret columns and model-declared column meanings the engine keeping its own state outside your database the operator-only setup assistant and the dialect boundary around everything database specific the SQLite dialect and CSV / Excel upload the MySQL and SQL Server dialects._
 
 ## 1. The big picture
 
@@ -41,11 +41,11 @@ flowchart LR
     eng -->|"SQL, tablesUsed, maskedColumns, schemaVersion, presentation, usedHistory, assumptions, refusalReason, columns"| gw
     gen <-->|OpenAI-compatible API| llm[[LLM + embedding model]]
     ret <-->|schema index| mem[(Engine state file<br/>SQLite)]
-    ret -->|"introspection, read only"| db[(Your database<br/>PostgreSQL, or a SQLite file)]
+    ret -->|"introspection, read only"| db[(Your database<br/>PostgreSQL, MySQL, SQL Server,<br/>or a SQLite file)]
     imp[Upload import<br/>CSV, Excel to tables] -.->|"file mode only: the one write"| db
     gw -.->|"POST /api/data/upload (operator)"| imp
     know <-->|verified examples, glossary| mem
-    exec -->|SELECT in a READ ONLY transaction| db
+    exec -->|"SELECT in a READ ONLY transaction<br/>(SQL Server: a transaction that is always rolled back)"| db
     user -.->|rate answers| fb
 ```
 
@@ -144,7 +144,7 @@ flowchart LR
         F3[Features/Library<br/>SqlTemplates, JsonLibraryStore]
         C2[Controllers<br/>Saved, Boards, Glossary]
         C3[SetupController, DataController<br/>Features/Setup: SetupService,<br/>ISetupGuide, IDatabaseInspector]
-        DG[Infrastructure/Dialects<br/>IDatabaseDialect, Postgres/, Sqlite/:<br/>validator, executor, probe, inspector, setup words]
+        DG[Infrastructure/Dialects<br/>IDatabaseDialect, Postgres/, MySql/,<br/>SqlServer/, Sqlite/:<br/>validator, executor, probe, inspector, setup words]
         I1[Infrastructure/Security<br/>ApiKey auth, ClientProfile,<br/>QueryAudit, IPrivilegeProbe checks]
         I2[Infrastructure/AiEngine<br/>typed HTTP client, Polly]
         P[Program.cs<br/>wiring, Serilog, health checks]
@@ -154,7 +154,7 @@ flowchart LR
         G[generation.py<br/>prompt, model call, retries]
         R[retrieval.py<br/>vector store, embedder, bridges]
         S[schema_catalog.py<br/>graph, documents, version]
-        DL[dialects/<br/>Dialect, postgres/: driver, pglast guard,<br/>introspection, health, plan, legacy<br/>sqlite/: sqlglot + SQLite guard, importer]
+        DL[dialects/<br/>Dialect, postgres/: driver, pglast guard,<br/>introspection, health, plan, legacy<br/>mysql/, mssql/, sqlite/: shared sqlglot_guard.py<br/>+ each database's rules; sqlite/ also the importer]
         Pol[schema_policy.py<br/>PII defaults, notes, visibility]
         SQ[sql_safety.py<br/>SqlPolicy, GuardResult, masking helpers]
         L[learning.py<br/>verified examples, glossary]
@@ -187,12 +187,16 @@ Which database you have is one decision, made in one place per service, and noth
 |---|---|---|---|
 | Engine | `dialects/base.py` `Dialect` | `dialects/postgres/` | connection pool and failure wording, schema and relationship introspection, value statistics, name quoting, the SQL guard (parser), the syntax rule and the "ties" wording in the prompt, health and `EXPLAIN` reports, read-only execution for the eval harness, the one-time legacy import |
 | Engine | same | `dialects/sqlite/` | the same list for a SQLite file, plus `import_file` (CSV / Excel into tables, with type inference). Its guard is two independent readers: sqlglot parses the SQL into a tree and applies the table and column policy, then SQLite itself compiles the result under an authorizer that allows only SELECT |
+| Engine | same | `dialects/mysql/` | the same list for MySQL 8 (aiomysql). The guard is the shared sqlglot guard plus MySQL's rules: text the server reads differently from a parser is refused before parsing (`/*! */` executable comments, `--x`, nested comments), file, sleep, lock and session functions are refused, unknown functions are refused unless known harmless, and table names are matched exactly. Queries run in `START TRANSACTION READ ONLY` under `max_execution_time` with a pinned `sql_mode`; value hints come from `ENUM` members, histograms and small tables |
+| Engine | same | `dialects/mssql/` | the same list for SQL Server (pymssql on worker threads). Shared sqlglot guard plus T-SQL's rules: `OPENROWSET` / `OPENQUERY` / `sys.fn_*` / session-identity functions, `SELECT INTO`, `EXEC`, variables and cross-database names are refused, and a comment inside a comment is refused because T-SQL nests them. The catalog is read from `sys.*`; the plan from `SET SHOWPLAN_XML` (needs the `SHOWPLAN` permission, and says so if it is missing) |
 | Gateway | `Infrastructure/Dialects/IDatabaseDialect.cs` | `Infrastructure/Dialects/Postgres/` | the data source and health check, `ISqlValidatorService` (with its lexer), `IQueryExecutionService`, `IPrivilegeProbe`, `IDatabaseInspector` and `ISetupGuide` for the setup assistant |
+| Gateway | same | `Infrastructure/Dialects/MySql/` | MySqlConnector, a lexical validator that independently refuses what the engine guard refuses (including executable comments and variables), an executor in a read-only transaction with a time limit and a row cap, a privilege probe that reads `SHOW GRANTS`, and a setup guide that prints the MySQL statements and both `.env` lines |
+| Gateway | same | `Infrastructure/Dialects/SqlServer/` | Microsoft.Data.SqlClient, a lexical validator for T-SQL (no separator is needed between statements, so keywords are refused anywhere), an executor whose transaction is always rolled back, a privilege probe over server and database roles and effective permissions, and a setup guide |
 | Gateway | same | `Infrastructure/Dialects/Sqlite/` | the same list for a SQLite file: a lexical validator, an executor that opens the file read-only, with `query_only` on, an authorizer and a timeout, and a setup guide that talks about files, not servers |
 
 **File mode.** With `DB_DIALECT=sqlite`, `FILE_IMPORT=true` and `DATABASE_URL` pointing at a data file in a volume, the operator drops a CSV or `.xlsx` on the setup page. `POST /api/data/upload` (unrestricted clients only, size-capped) passes the bytes to the engine's `POST /v1/data/import`, which parses them, infers integer / real / date / text columns, writes one table per file (per sheet), and rebuilds the schema index. Everything is one transaction, so a bad file changes nothing; an existing table is replaced only when the operator confirms. The model sees column names, never rows, exactly as with a server database. The gateway opens the same file read-only (the volume is mounted `:ro` for it), and an upload is refused outright unless the file is one OpsPilot manages: a SQLite file you bring is never written.
 
-The rest of each service takes the interface. `ai-engine/tests/test_architecture.py` and `tests/OpsPilotAI.Tests/ArchitectureTests.cs` fail the build if a driver, a SQL parser, a catalog query or a concrete dialect appears outside the dialect folders (the engine's own SQLite state file is the one allowed exception, because it is not your database). A database that cannot meet an item in the table, for example no read-only transaction, is not a dialect we ship: the second barrier would be missing.
+The rest of each service takes the interface. `ai-engine/tests/test_architecture.py` and `tests/OpsPilotAI.Tests/ArchitectureTests.cs` fail the build if a driver, a SQL parser, a catalog query or a concrete dialect appears outside the dialect folders (the engine's own SQLite state file is the one allowed exception, because it is not your database). The rule for a new database is that the guard is never the only barrier. PostgreSQL, MySQL and SQLite have a read-only transaction or connection. SQL Server has no read-only mode, so its second barrier is different: every query runs in a transaction that is always rolled back (a write that slipped through is undone), and the login is meant to be a plain `db_datareader`, which the setup checklist and the privilege check verify (and `REQUIRE_LEAST_PRIVILEGE_DB_USER=true` makes the app refuse to start with a login that can write). That is weaker than a read-only transaction against a login that is allowed to write, and the setup page says so. A per-client `DbRole` exists only for PostgreSQL; on MySQL and SQL Server a client configured with one is refused, never silently run without it.
 
 Adding one: a folder in each service, a class implementing the contract, one line in `create_dialect` / `DatabaseDialects.Create`, and it must pass the same guard tests and e2e scenarios before it is listed. `DB_DIALECT` (engine) and `Database:Dialect` (gateway) select it.
 
@@ -265,12 +269,16 @@ Runtime files: `logs/audit-*.log` (one JSON line per question, no result data), 
 | End to end | real engine + gateway + PostgreSQL, scripted model (includes saved questions, boards, learning) | `python scripts/e2e/run_e2e.py` (`--serve` keeps it running for the browser) |
 | End to end, file mode | real engine + gateway on a SQLite file, uploads, masking, unsafe SQL, byte-for-byte file check; no database server needed | `python scripts/e2e/run_e2e_files.py` |
 | Guard contract | the same guard tests run for every dialect | `ai-engine/tests/test_guard_contract.py` |
+| Dialect specifics | MySQL and SQL Server guard cases, plus live ones against a throwaway server (`OPSPILOT_TEST_MYSQL_URL`, `OPSPILOT_TEST_MSSQL_URL`; scripts `scripts/e2e/hotel_mysql.sql`, `hotel_mssql.sql`) | `ai-engine/tests/test_mysql_dialect.py`, `test_mssql_dialect.py` |
+| Gateway + MySQL / SQL Server | validators, executors, privilege rules, setup guides; live read-only, timeout, rollback and privilege checks with `OPSPILOT_TEST_MYSQL`, `OPSPILOT_TEST_MYSQL_ADMIN`, `OPSPILOT_TEST_MSSQL`, `OPSPILOT_TEST_MSSQL_ADMIN` | `dotnet test tests/OpsPilotAI.Tests` |
+| End to end, MySQL / SQL Server | real engine + gateway + the database, scripted model: unsafe SQL, masking, probes, table lists, self-correction, health and plan answers, audit, no row data or password in logs | `python scripts/e2e/run_e2e_server.py --dialect mysql` (or `sqlserver`) |
 | Accuracy | golden set against a real model | `python -m evals run` (manual, needs LLM quota) |
 
 ## Change log
 
 | When | Change |
 |---|---|
+| MySQL and SQL Server | Two more dialects. Engine: `dialects/mysql/` (aiomysql, `START TRANSACTION READ ONLY` plus a server-side time limit) and `dialects/mssql/` (pymssql, a transaction that is always rolled back, because SQL Server has no read-only transaction; the login must be a plain `db_datareader`, which the privilege probe checks). Both parse with sqlglot through one shared guard (`dialects/sqlglot_guard.py`, which the SQLite guard now uses too): forbidden statement kinds, denied functions, table-function allow-list, exact table-name case. Gateway: `Infrastructure/Dialects/MySql/` (MySqlConnector) and `SqlServer/` (Microsoft.Data.SqlClient), each with its own lexer, validator, executor, privilege probe, setup guide and inspector. `DbRole` is refused outside PostgreSQL. The setup page takes its placeholder, schema default and server label from the dialect. |
 | SQLite and uploads | A second dialect, for a SQLite file, and CSV / Excel upload into a file OpsPilot manages. Engine: `dialects/sqlite/` (sqlglot guard checked again by SQLite's own compiler under an authorizer, importer, health, plan) with `POST /v1/data/import`; gateway: `Infrastructure/Dialects/Sqlite/` (lexical validator, read-only executor with authorizer and timeout) with `POST /api/data/upload`; the setup page shows an upload box instead of a connection test, and the setup checklist words come from the dialect's `ISetupGuide`. Honest health reporting for a file (no usage counters, so no claim about scans). While adding it, a guard test found that on PostgreSQL `count(CASE WHEN email LIKE 'a%' THEN 1 END)` was not masked for a client without personal-data rights, letting values be probed a letter at a time; fixed for both dialects and pinned by the shared guard contract tests. DuckDB is deferred (it needs a native library in the gateway and SQLite already covers files) |
 | Dialects | Everything that depends on the database engine moved behind `Dialect` (engine) and `IDatabaseDialect` (gateway), with PostgreSQL as the first implementation. The shared engine code lost its driver, parser and catalog SQL; the prompt's syntax rule and "ties" wording come from the dialect (identical text for PostgreSQL); `SqlDraft` no longer parses SQL (the guard does, with the policy); the gateway retries a rejected query from `PipelineException.CorrectableByModel` instead of a Npgsql exception; the privilege probe returns a plain `PrivilegeReport`. Two architecture tests enforce the boundary. Behaviour for PostgreSQL is unchanged (e2e 105/105, prompt text byte-identical) |
 | Own state, not your database | The engine no longer writes to the user's database: the schema index, verified examples and learned definitions moved from pgvector tables in it (`schema_embeddings`, `verified_examples`, `learned_glossary`) to one SQLite file (`STATE_PATH`, a volume). Search is the same exact cosine scan, so ranking is unchanged (tested against plain cosine). Both services now run with a read-only login, no extension is needed, and the first question builds the index itself. On first start earlier learning is copied across by reading only (`legacy_import.py`, to be removed once no install has the old tables). e2e proves it: the engine runs on a PostgreSQL **without pgvector** with a read-only login and the database has no new table or extension afterwards |

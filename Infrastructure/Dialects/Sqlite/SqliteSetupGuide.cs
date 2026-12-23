@@ -13,6 +13,8 @@ public sealed class SqliteSetupGuide : ISetupGuide
 
     public bool HasLogins => false;
 
+    public string DefaultSchema(ConnectionParts? parts) => "main";
+
     public bool TryParse(string? input, out ConnectionParts parts, out string error)
     {
         parts = new("", 0, "", "", "", "");

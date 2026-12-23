@@ -9,7 +9,8 @@
 #              built from ./ai-engine. Internal only: no host port is published.
 #   app        .NET gateway: authentication, rate limiting, read-only SQL execution.
 #
-# OpsPilot does not run a database. It connects to YOUR existing one (TARGET_DB_* in .env).
+# OpsPilot does not run a database. It connects to YOUR existing one (TARGET_DB_* in .env for PostgreSQL; for MySQL,
+# SQL Server or a data file set DB_DIALECT, DATABASE_URL and GATEWAY_DB_CONNECTION instead: see .env.example).
 # A database in another Docker container on this machine: TARGET_DB_HOST=host.docker.internal
 # and TARGET_DB_PORT = the port that container publishes (e.g. 5433).
 

@@ -14,6 +14,8 @@ public sealed class PostgresSetupGuide : ISetupGuide
 
     public bool HasLogins => true;
 
+    public string DefaultSchema(ConnectionParts? parts) => "public";
+
     public string Connected(DatabaseInspection db) => $"Connected to \"{db.Database}\" as \"{db.User}\".";
 
     public string ConnectFix =>

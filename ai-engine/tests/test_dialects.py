@@ -97,9 +97,9 @@ def test_the_catalog_documents_a_schema_with_the_dialects_quoting_and_introspect
 
 
 def test_an_unknown_database_is_refused_by_name_and_the_supported_ones_are_listed() -> None:
-    with pytest.raises(ValueError, match=r"Unknown DB_DIALECT 'oracle'.*postgresql, sqlite"):
+    with pytest.raises(ValueError, match=r"Unknown DB_DIALECT 'oracle'.*postgresql, mysql, sqlserver, sqlite"):
         create_dialect("oracle", "oracle://x")
-    assert SUPPORTED == ("postgresql", "sqlite")
+    assert SUPPORTED == ("postgresql", "mysql", "sqlserver", "sqlite")
     assert isinstance(create_dialect("PostgreSQL", "postgresql://x"), PostgresDialect)
 
 

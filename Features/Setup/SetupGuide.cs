@@ -13,6 +13,10 @@ public interface ISetupGuide
     /// leaves out the privilege line instead of saying something meaningless about it.</summary>
     bool HasLogins { get; }
 
+    /// <summary>The schema the checklist and the connection test assume when none is given: "public" for PostgreSQL, the
+    /// database itself for MySQL (where the two are the same thing). <paramref name="parts"/> is null when no connection was pasted.</summary>
+    string DefaultSchema(ConnectionParts? parts);
+
     /// <summary>The checklist line for a database that answered.</summary>
     string Connected(DatabaseInspection db);
 

@@ -27,6 +27,8 @@ public class ArchitectureTests
                 var rel = Path.GetRelativePath(Root, f).Replace('\\', '/');
                 return !rel.StartsWith("tests/") && !rel.StartsWith("obj/") && !rel.StartsWith("bin/")
                        && !rel.StartsWith("Infrastructure/Dialects/Postgres/")
+                       && !rel.StartsWith("Infrastructure/Dialects/MySql/")
+                       && !rel.StartsWith("Infrastructure/Dialects/SqlServer/")
                        && !rel.StartsWith("Infrastructure/Dialects/Sqlite/");
             });
 
@@ -44,7 +46,7 @@ public class ArchitectureTests
     public void No_database_driver_is_used_outside_a_dialect()
     {
         var offenders = SharedCode()
-            .Where(f => Regex.IsMatch(File.ReadAllText(f), @"\bNpgsql\b|\bMySql\b|MySqlConnector|Microsoft\.Data\.SqlClient|Microsoft\.Data\.Sqlite|\bOracle\.ManagedDataAccess\b|AspNetCore\.HealthChecks\.(NpgSql|MySql|SqlServer|Sqlite)"))
+            .Where(f => Regex.IsMatch(File.ReadAllText(f), @"\bNpgsql\b|\bMySql(Connection|Command|DataSource|Exception|DataReader)\w*\b|MySqlConnector|Microsoft\.Data\.SqlClient|\bSql(Connection|Command|DataReader|Exception|Transaction|Parameter)\w*\b|Microsoft\.Data\.Sqlite|\bOracle\.ManagedDataAccess\b|AspNetCore\.HealthChecks\.(NpgSql|MySql|SqlServer|Sqlite)"))
             .Select(f => Path.GetRelativePath(Root, f)).ToList();
         Assert.True(offenders.Count == 0, $"Put these behind IDatabaseDialect: {string.Join(", ", offenders)}");
     }
@@ -53,7 +55,7 @@ public class ArchitectureTests
     public void No_catalog_query_or_concrete_dialect_is_named_outside_a_dialect()
     {
         var catalog = new Regex(@"information_schema|pg_catalog|pg_class|pg_roles|pg_stat_|pg_namespace");
-        var concrete = new Regex(@"Dialects\.(Postgres|Sqlite)|\b(Postgres|Sqlite)[A-Z]\w+");
+        var concrete = new Regex(@"Dialects\.(Postgres|MySql|SqlServer|Sqlite)|\b(Postgres|MySql|SqlServer|Sqlite)[A-Z]\w+");
         var offenders = SharedCode()
             .Where(f => !f.EndsWith("IDatabaseDialect.cs"))   // the one place that chooses a dialect by name
             .Where(f => catalog.IsMatch(File.ReadAllText(f)) || concrete.IsMatch(File.ReadAllText(f)))

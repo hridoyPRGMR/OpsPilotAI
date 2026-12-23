@@ -26,7 +26,7 @@ public interface IDatabaseDialect
 
 public static class DatabaseDialects
 {
-    public static readonly IReadOnlyList<string> Supported = ["postgresql", "sqlite"];
+    public static readonly IReadOnlyList<string> Supported = ["postgresql", "mysql", "sqlserver", "sqlite"];
 
     public static IDatabaseDialect Create(string? name)
     {
@@ -34,6 +34,8 @@ public static class DatabaseDialects
         return key switch
         {
             "postgresql" or "postgres" => new Postgres.PostgresDialect(),
+            "mysql" or "mariadb" => new MySql.MySqlDialect(),
+            "sqlserver" or "mssql" or "sql_server" => new SqlServer.SqlServerDialect(),
             "sqlite" or "sqlite3" => new Sqlite.SqliteDialect(),
             _ => throw new InvalidOperationException(
                 $"Unknown Database:Dialect '{name}'. Supported: {string.Join(", ", Supported)}.")
