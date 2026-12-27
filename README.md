@@ -6,6 +6,22 @@
 
 <img width="1130" height="700" alt="screenshot" src="https://github.com/user-attachments/assets/d087659e-0a65-4930-be7d-bdf50bc374da" />
 
+### Screenshots
+
+The web chat at `/chat`, on a sample hotel-booking database.
+
+| Start: example questions written from your schema | An answer as a chart, with what was assumed |
+|---|---|
+| ![Chat start screen with example questions](docs/images/chat-start.png) | ![Bookings per month shown as shares, with the assumption stated](docs/images/chat-trend.png) |
+
+| Follow-up questions keep their context | The SQL is always one click away |
+|---|---|
+| ![A follow-up narrows the Dhaka hotel count to 5-star hotels](docs/images/chat-follow-up.png) | ![Top 5 cities by bookings as bars, with the SQL open](docs/images/chat-show-sql.png) |
+
+**Is my query fast?** The plan is read, not run:
+
+![A query plan check reporting an index lookup](docs/images/chat-query-plan.png)
+
 ### Project Goals
 
 - Enable non-technical users to query databases using natural language
