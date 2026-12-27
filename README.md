@@ -4,8 +4,6 @@
 
 **OpsPilotAI** is a production-grade Text-to-SQL platform that converts natural language questions into executable SQL queries using AI. You point it at **your existing database** (PostgreSQL, MySQL, SQL Server, or a SQLite / CSV / Excel file), and it answers questions about it. It uses a Retrieval-Augmented Generation (RAG) pipeline backed by pgvector for semantic schema retrieval, and any OpenAI-compatible LLM for inference: a local server (llama.cpp, Ollama) or a hosted API (OpenAI, Google Gemini).
 
-<img width="1130" height="700" alt="screenshot" src="https://github.com/user-attachments/assets/d087659e-0a65-4930-be7d-bdf50bc374da" />
-
 ### Screenshots
 
 The web chat at `/chat`, on a sample hotel-booking database.
