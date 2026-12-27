@@ -2,7 +2,6 @@
 
 import json
 import logging
-import re
 from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass, field
@@ -60,7 +59,7 @@ RULES (strictly enforced):
 
 12. When the question asks WHICH users, customers, rooms or other things did or have something, return each one once: use DISTINCT or EXISTS, never a join that repeats the same entity once per related row.
 
-13. assumptions lists, in plain words, every choice you made that the user did not state and that changes the numbers: which column you took for a word ("cancelled" = Status 2 is a guess when the column is a bare integer), which date you filtered or grouped on, what you counted as revenue. At most 4 short items; an empty list when nothing was guessed. If the guess could make the answer wrong and the schema gives no hint, ask (rule 8) instead.
+13. assumptions lists, in plain words, every choice you made that the user did not state and that changes the numbers: which column you took for a word ("cancelled" = Status 2 is a guess when the column is a bare integer), which date you filtered or grouped on, what you counted as revenue. At most 4 short items; an empty list when nothing was guessed. The user reads them: write about their data in plain words, never about turns, turn numbers or how the conversation was used. If the guess could make the answer wrong and the schema gives no hint, ask (rule 8) instead.
 
 14. refusal_reason is a short sentence when the request asks to change, delete or create data, to reveal passwords, tokens or other secrets, or is otherwise something you must not do. Then leave sql_query empty and set clarification_needed to false. Otherwise it is an empty string. A refusal is not a question: never use clarification for it.
 
@@ -68,7 +67,7 @@ RULES (strictly enforced):
 
 16. columns describes EVERY column your query returns, by its output name (the alias). role: "total" = an amount that makes sense when added up (a count, revenue, nights, quantity); "rate" = a value that must NOT be added up (an average, rating, ratio, share, a price per night, a minimum or maximum); "id" = an identifier or code (keys, ids, a status or type code, a year); "label" = a name or category; "time" = a date or time. unit: "money" for amounts of money, "percent" for percentages and shares, "count" for counts, "days" for durations in days, otherwise "none". Use [] only when sql_query is empty.
 
-Respond with a JSON object containing: sql_query, tables_used, confidence_score, clarification_needed, clarification_question, presentation, intent, assumptions, refusal_reason, growth_factor, columns.
+Respond with a JSON object containing: sql_query, tables_used, confidence_score, clarification_needed, clarification_question, presentation, intent, assumptions, refusal_reason, growth_factor, columns, based_on_turn.
 
 ### SCHEMA ###
 {schema}{extras}"""
@@ -98,11 +97,14 @@ You may select them (they appear as ***) or count them, but never filter, join, 
 _HISTORY_BLOCK = """
 
 ### CONVERSATION SO FAR (oldest first) ###
-The new question may refer to these ("their", "that", "and for last month?"). Resolve such
-references from here, keep the same filters unless the user changes them, and still follow every rule.
-Words like "same", "it", "that", "those" or "also" refer to the MOST RECENT turn (the last one listed): rewrite
-its SQL with the requested change. Ask for clarification only when even the most recent turn cannot be the
-reference.
+First decide whether the new message stands on its own or builds on an earlier turn.
+- It STANDS ON ITS OWN when it says what it is about and is complete without the conversation, even if the subject
+  is related. Then ignore the conversation: carry over no filter, period, place or grouping from it.
+- It BUILDS ON a turn when it only makes sense with it: it changes, narrows or corrects an earlier query, points
+  back at one, or leaves out what it is about. Then start from that turn's SQL, apply the change, and keep every
+  other filter and what was being measured (a count stays a count). This is usually the most recent turn; take an
+  earlier one when the user points to it. Ask for clarification only when no turn can be the one meant.
+Set based_on_turn to the number of the turn you built on, or 0 when the message stands on its own.
 {turns}"""
 
 _REPLY_BLOCK = """
@@ -130,13 +132,25 @@ def format_examples(examples: Sequence[Example]) -> str:
 
 
 def format_history(history: Sequence[HistoryTurn]) -> str:
+    def line(text: str) -> str:
+        return " ".join(text.split())  # one line each: text from the client cannot start a heading of its own
+
     lines = []
     for number, turn in enumerate(history, 1):
-        lines.append(f"{number}. Question: {' '.join(turn.question.split())}")
+        lines.append(f"{number}. Question: {line(turn.question)}")
         if turn.sql:
-            lines.append(f"   SQL: {' '.join(turn.sql.split())}")
-        elif turn.asked:
-            lines.append(f"   You asked the user back: {' '.join(turn.asked.split())}  (not answered yet)")
+            lines.append(f"   SQL: {line(turn.sql)}")
+        if turn.assumptions:
+            lines.append(f"   You assumed (not confirmed by the user): {line('; '.join(turn.assumptions))}")
+        if turn.asked and not turn.sql:
+            waiting = "  (not answered yet)" if number == len(history) else ""
+            lines.append(f"   You asked the user back: {line(turn.asked)}{waiting}")
+        elif turn.outcome == "refused":
+            lines.append(f"   You refused: {line(turn.note or '')}")
+        elif turn.note:
+            lines.append(f"   You told the user: {line(turn.note)}")
+        elif turn.outcome == "failed":
+            lines.append("   This could not be answered.")
     return "\n".join(lines)
 
 
@@ -145,30 +159,11 @@ def awaiting_reply(history: Sequence[HistoryTurn]) -> bool:
     return bool(history) and not history[-1].sql and bool(history[-1].asked)
 
 
-# Words that point back at an earlier answer ("their", "that", "the same", "instead"), anywhere in the question...
-_REFERENCES = re.compile(
-    r"\b(it|its|they|them|their|theirs|that|those|these|same|again|instead|previous|above|earlier|also|too|as well|else|"
-    r"this (search|query|report|result|one|data)|optimi[sz]ed?|faster|slow|speed)\b",
-    re.IGNORECASE,
-)
-# ...and openers that continue a thought ("and for last month?", "what about 2026", "only the paid ones").
-_OPENERS = re.compile(r"^\s*(and|but|also|now|then|only|just|what about|how about|sort|filter|group|break|show them)\b", re.IGNORECASE)
-
-
-def depends_on_history(question: str, history: Sequence[HistoryTurn] = ()) -> bool:
-    """A question that stands on its own is answered on its own; mixing in an unrelated earlier one misleads
-    both the table search and the model. Very short, reference-like or continuing questions are follow-ups.
-
-    The exception is a message that follows a question the engine asked back: whether it is the reply or a new
-    question cannot be told from its words ("Status 2 means cancelled"), so the model gets both and decides."""
-    if awaiting_reply(history):
-        return True
-    return len(question.split()) <= 3 or bool(_REFERENCES.search(question) or _OPENERS.search(question))
-
-
 def retrieval_query(question: str, history: Sequence[HistoryTurn]) -> str:
-    """A follow-up is often too short to find its tables, so the last question joins the search."""
-    return f"{history[-1].question.strip()} {question.strip()}" if history else question
+    """What the table search is asked. A reply to a question back ("status 2") cannot find tables by itself, so the
+    question it answers joins it. Otherwise the message is searched alone: earlier words would crowd out a new
+    subject, and a follow-up gets its tables from the earlier SQL instead."""
+    return f"{history[-1].question.strip()} {question.strip()}" if awaiting_reply(history) else question
 
 
 def build_messages(
@@ -211,6 +206,12 @@ def build_messages(
     ]
 
 
+def _answered_turn(number: int, history: Sequence[HistoryTurn]) -> int:
+    """The model's claim of which turn it built on, kept only if that turn had a query or something said; else 0."""
+    built_on = history[number - 1] if 1 <= number <= len(history) else None
+    return number if built_on and (built_on.sql or built_on.note) else 0
+
+
 MODEL_BUSY_MESSAGE = "The AI model is busy or unreachable right now. Please try again in a moment."
 
 
@@ -235,6 +236,26 @@ class _ModelUnavailable(Exception):
 def _validation_message(err: ValidationError) -> str:
     first = err.errors()[0]
     return str(first.get("msg", "invalid response")).removeprefix("Value error, ")
+
+
+def _log_usage(completion: Any, model: str, kind: str, size: str) -> None:
+    """One line of numbers per model call, to see what a question costs. Never any text of the prompt or the answer.
+
+    ``cached`` and ``total`` are what the provider reports; not every server sends them, or any usage at all."""
+    usage = getattr(completion, "usage", None)
+    if usage is None:
+        return
+    details = getattr(usage, "prompt_tokens_details", None)
+    log.info(
+        "Tokens: kind=%s model=%s input=%s cached=%s output=%s total=%s %s",
+        kind,
+        model,
+        getattr(usage, "prompt_tokens", None),
+        getattr(details, "cached_tokens", None),
+        getattr(usage, "completion_tokens", None),
+        getattr(usage, "total_tokens", None),
+        size,
+    )
 
 
 class SqlGenerator:
@@ -296,15 +317,19 @@ class SqlGenerator:
     async def _previous_tables(
         self, history: Sequence[HistoryTurn], visible: frozenset[str] | None
     ) -> list[str]:
-        """Tables of the last answered turn: "only the paid ones" rewrites that SQL without naming its tables."""
-        sql = next((turn.sql for turn in reversed(history) if turn.sql), None)
-        if sql is None or self._catalog is None or not visible:
+        """Tables of every earlier query sent: the model may build on any of them without naming its tables."""
+        if not any(turn.sql for turn in history) or self._catalog is None or not visible:
             return []
         policy, _ = await self._policy_for(sorted(visible), False)  # only reads the names; nothing is run
-        try:
-            return list(self._dialect.enforce(sql, policy).relations)
-        except UnsafeSqlError:  # history comes from the client: SQL the guard refuses adds nothing
-            return []
+        found: list[str] = []
+        for turn in reversed(history):
+            if not turn.sql:
+                continue
+            try:
+                found.extend(self._dialect.enforce(turn.sql, policy).relations)
+            except UnsafeSqlError:  # history comes from the client: SQL the guard refuses adds nothing
+                continue
+        return list(dict.fromkeys(found))
 
     async def _relevant_schema(
         self,
@@ -313,7 +338,7 @@ class SqlGenerator:
         tables: frozenset[str] | None = None,
         history: Sequence[HistoryTurn] = (),
     ) -> list[SchemaMatch]:
-        """The tables for the prompt. ``history`` holds the turns this question builds on, if any."""
+        """The tables for the prompt, including those of the earlier queries in ``history``."""
         if tables is not None and not tables:
             raise EngineError(
                 Stage.SCHEMA_RETRIEVAL, "No tables are available to this API client.", 403
@@ -411,7 +436,7 @@ class SqlGenerator:
                     examples.append(candidate)
                     if len(examples) == self._examples_per_question:
                         break
-        terms = matching_terms(await self._knowledge.list_terms(), text)
+        terms = matching_terms(await self._knowledge.list_terms(), " ".join([*(t.question for t in history), question]))
         glossary = "\n".join(f"- {term}: {meaning}" for term, meaning in terms.items())
         return examples, glossary
 
@@ -427,7 +452,6 @@ class SqlGenerator:
         mask_pii: bool = False,
         history: Sequence[HistoryTurn] = (),
     ) -> PromptPreview:
-        history = history if depends_on_history(question, history) else ()
         tables = await self._visible_tables(allowed_tables)
         matches = await self._relevant_schema(question, top_k, tables, history)
         _, glossary, protected = await self._policy(matches, mask_pii)
@@ -454,6 +478,7 @@ class SqlGenerator:
         messages: list[dict[str, str]],
         schema: dict | None = None,
         schema_name: str = "sql_draft",
+        size: str = "",
     ) -> str:
         try:
             completion = await endpoint.client.chat.completions.create(
@@ -484,6 +509,7 @@ class SqlGenerator:
         except OpenAIError as exc:
             raise EngineError(Stage.SQL_GENERATION, f"LLM request failed: {exc}", 502) from exc
 
+        _log_usage(completion, endpoint.model, schema_name, size)
         choice = completion.choices[0] if completion.choices else None
         if choice is None or getattr(choice.message, "refusal", None):
             raise EngineError(Stage.SQL_GENERATION, "The model refused to answer.", 502)
@@ -495,6 +521,7 @@ class SqlGenerator:
         start: int = 0,
         schema: dict | None = None,
         schema_name: str = "sql_draft",
+        size: str = "",
     ) -> tuple[str, str, int]:
         """Ask the first usable model, falling back to the next only if it is unavailable.
 
@@ -504,7 +531,7 @@ class SqlGenerator:
         for index in range(start, len(self._endpoints)):
             endpoint = self._endpoints[index]
             try:
-                return await self._call(endpoint, messages, schema, schema_name), endpoint.model, index
+                return await self._call(endpoint, messages, schema, schema_name, size), endpoint.model, index
             except _ModelUnavailable as unavailable:
                 if index == len(self._endpoints) - 1:
                     raise unavailable.error from unavailable
@@ -567,7 +594,6 @@ class SqlGenerator:
         failed_sql: str | None = None,
         failed_error: str | None = None,
     ) -> GenerateSqlResponse:
-        history = history if depends_on_history(question, history) else ()
         tables = await self._visible_tables(allowed_tables)
         matches = await self._relevant_schema(question, top_k, tables, history)
         policy, glossary, protected = await self._policy(matches, mask_pii)
@@ -595,12 +621,19 @@ class SqlGenerator:
                     "Return the full JSON object.",
                 },
             ]
+        # How the prompt is made up, in characters, beside the provider's token count.
+        size = (
+            f"prompt_chars={len(messages[0]['content'])} schema_chars={sum(len(m.schema_text) for m in matches)} "
+            f"history_chars={len(format_history(history))} turns={len(history)} tables={len(matches)}"
+        )
         last_error = "no attempts made"
         endpoint_index = 0
         used_model = self._model
 
         for attempt in range(1, self._max_attempts + 1):
-            content, used_model, endpoint_index = await self._complete(messages, endpoint_index)
+            content, used_model, endpoint_index = await self._complete(
+                messages, endpoint_index, size=f"attempt={attempt} {size}"
+            )
             try:
                 draft = SqlDraft.model_validate_json(content)
                 unknown = [t for t in draft.tables_used if t.lower() not in known_tables]
@@ -612,6 +645,8 @@ class SqlGenerator:
                 guarded = None
                 if policy is None and draft.sql_query and not draft.clarification_needed and not refused:
                     self._dialect.assert_read_only(draft.sql_query)  # no catalog: the structural check only
+                if draft.sql_query:
+                    draft.sql_query = self._dialect.stable_order(draft.sql_query)  # before the guard: it checks what runs
                 if (
                     policy is not None
                     and not draft.clarification_needed
@@ -659,7 +694,7 @@ class SqlGenerator:
                 model=used_model,
                 schema_version=(await self._catalog.snapshot()).version if self._catalog else None,
                 presentation=draft.presentation,
-                used_history=bool(history) and not awaiting_reply(history),
+                based_on_turn=_answered_turn(draft.based_on_turn, history),
                 intent=draft.intent,
                 assumptions=draft.assumptions,
                 refusal_reason=draft.refusal_reason,

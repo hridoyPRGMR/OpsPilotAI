@@ -193,6 +193,14 @@ def main() -> int:
     s, t = call("GET", f"{g}/schema/tables", "admin")
     check("...and an operator sees every table but never the bookkeeping one", s == 200 and t == ["bangla", "guests", "hotel_rooms", "hotel_stays"], (s, t))
 
+    print("\nthe conversation's own notes come back")
+    _, first = ask("analyst", "how many guests")
+    _, odd = ask("analyst", "something nobody scripted")
+    turns = [first.get("turn"), odd.get("turn")]
+    check("every answer carries a note, a question back included", [t and t.get("outcome") for t in turns] == ["answered", "asked"], turns)
+    s, r = call("POST", f"{g}/api/query", "analyst", {"question": "how many guests", "history": turns})
+    check("...and the notes are accepted back as history", s == 200 and r.get("success"), (s, r))
+
     print("\nsetup speaks about files")
     s, bad = call("POST", f"{g}/api/setup/test-connection", "admin", {"connection": "Host=a;Database=b;Username=u"})
     check("there is no connection to test, and it says why", s == 400 and "data file" in json.dumps(bad), (s, bad))

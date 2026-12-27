@@ -51,6 +51,7 @@ public class ResultSummarizerTests
         Assert.Contains("3 rows.", text);
         Assert.Contains("sum 600.00", text);
         Assert.Contains("average 200.00", text);
+        Assert.Contains("(across these 3 rows)", text);   // never read as a figure about all the data
         Assert.Contains("Highest: Rajshahi (300.00)", text);
     }
 

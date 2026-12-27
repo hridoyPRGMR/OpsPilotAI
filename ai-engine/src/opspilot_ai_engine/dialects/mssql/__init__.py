@@ -73,6 +73,7 @@ class MsSqlDialect(Dialect):
     name = "sqlserver"
     display_name = "SQL Server"
     default_schema = "dbo"
+    sqlglot_name = "tsql"
     syntax_rule = (
         "Use SQL Server (T-SQL) syntax. Copy table and column names EXACTLY as written in the schema, wrapped in square "
         "brackets ([Bookings].[Total]). Text values go in single quotes. Limit rows with SELECT TOP (n) ..., or ORDER BY ... "

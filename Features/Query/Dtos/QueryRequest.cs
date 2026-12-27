@@ -35,4 +35,16 @@ public sealed class ConversationTurn
     /// either the reply or a new question, and the engine's model decides which.</summary>
     [MaxLength(2000)]
     public string? Asked { get; init; }
+
+    /// <summary>How the turn ended: answered, asked, refused, analysis or failed.</summary>
+    [MaxLength(20)]
+    public string? Outcome { get; init; }
+
+    /// <summary>What was said when there is more to it than SQL (why it refused, what an analysis advised).</summary>
+    [MaxLength(1000)]
+    public string? Note { get; init; }
+
+    /// <summary>Choices the model made for this answer that the user had not stated.</summary>
+    [MaxLength(4)]
+    public IReadOnlyList<string>? Assumptions { get; init; }
 }

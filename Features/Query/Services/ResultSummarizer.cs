@@ -56,9 +56,11 @@ public static class ResultSummarizer
             return head;
 
         // A rating, score or rate is not additive: a sum of star ratings means nothing, so only report its average.
+        // The rows may be a "top 50" the user asked for, so the figures say what they were worked out over.
+        var over = data.Count > 1 ? $" (across these {data.Count:N0} rows)" : "";
         var summary = IsRate(measure)
-            ? $"{head} {Humanize(measure)}: average {Show(Math.Round(values.Average(), 2))}."
-            : $"{head} {Humanize(measure)}: sum {Show(values.Sum())}, average {Show(Math.Round(values.Average(), 2))}.";
+            ? $"{head} {Humanize(measure)}: average {Show(Math.Round(values.Average(), 2))}{over}."
+            : $"{head} {Humanize(measure)}: sum {Show(values.Sum())}, average {Show(Math.Round(values.Average(), 2))}{over}.";
         if (label is not null && values.Count > 1)
         {
             var top = data.Where(r => ToDecimal(r[measure]).HasValue).MaxBy(r => ToDecimal(r[measure])!.Value)!;

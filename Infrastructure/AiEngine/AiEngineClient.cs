@@ -75,7 +75,10 @@ public sealed class AiEngineClient(HttpClient http, ILogger<AiEngineClient> logg
         string question, ClientProfile profile, IReadOnlyList<Features.Query.Dtos.ConversationTurn>? history = null,
         string? failedSql = null, string? failedError = null) =>
         new(question, AllowedTables: profile.AllowedTables, MaskPii: !profile.CanViewPii,
-            History: history?.Select(t => new EngineHistoryTurn(t.Question, t.Sql, t.Asked)).ToList(),
+            History: history?.Select(t => new EngineHistoryTurn(
+                t.Question, t.Sql, t.Asked, t.Outcome, t.Note,
+                // The request model bounds how many, not how long each is; the engine bounds both.
+                t.Assumptions?.Select(a => a.Length <= 300 ? a : a[..300]).ToList())).ToList(),
             FailedSql: failedSql, FailedError: failedError);
 
     public async Task<IReadOnlyList<EngineSchemaMatch>> RetrieveSchemaAsync(

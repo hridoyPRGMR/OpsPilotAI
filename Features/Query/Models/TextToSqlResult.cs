@@ -40,6 +40,8 @@ public sealed record TextToSqlResult
     public string? Presentation { get; init; }
     /// <summary>Findings of a database health analysis (empty for ordinary data questions).</summary>
     public IReadOnlyList<HealthFinding> Findings { get; init; } = [];
+    /// <summary>Set when the answer is an analysis, not data: "query plan" or "database health".</summary>
+    public string? Analysis { get; init; }
 }
 
 public sealed record HealthFinding(string Severity, string? Table, string Title, string Detail, string? Suggestion);

@@ -5,7 +5,8 @@
 * ``SqlDraft`` is the structured output the LLM must produce (snake_case, validated).
 """
 
-from typing import Any, Self
+import re
+from typing import Annotated, Any, Self
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from pydantic.alias_generators import to_camel
@@ -13,6 +14,7 @@ from pydantic.alias_generators import to_camel
 from opspilot_ai_engine.sql_safety import normalize_sql
 
 MIN_CONFIDENCE = 0.70
+_TURN_NUMBER = re.compile(r"\bturns?\s*#?\d", re.IGNORECASE)
 
 
 class ApiModel(BaseModel):
@@ -89,6 +91,10 @@ class HistoryTurn(ApiModel):
     question: str = Field(min_length=1, max_length=2000)
     sql: str | None = Field(default=None, max_length=4000)
     asked: str | None = Field(default=None, max_length=2000)
+    outcome: str | None = Field(default=None, max_length=20)
+    # What was said when there is more to it than SQL: why it refused, what an analysis advised. Never results.
+    note: str | None = Field(default=None, max_length=1000)
+    assumptions: list[Annotated[str, Field(max_length=300)]] | None = Field(default=None, max_length=4)
 
 
 MAX_HISTORY_TURNS = 5
@@ -183,8 +189,7 @@ class GenerateSqlResponse(ApiModel):
     schema_version: str | None = None
     # How the answer reads best, judged from the question alone (never from data): see PRESENTATIONS.
     presentation: str = "auto"
-    # True when the earlier turns of the conversation were actually used for this question.
-    used_history: bool = False
+    based_on_turn: int = 0  # 1-based turn of the history the answer builds on; 0 = none
     # "data" (answer with SQL) or "database" (the question is about the database itself: run the health analysis).
     intent: str = "data"
     # The SQL has an ORDER BY: when the result is cut off, what is shown are its top rows.
@@ -301,6 +306,7 @@ class SqlDraft(BaseModel):
     assumptions: list[str] = Field(default_factory=list)
     refusal_reason: str | None = None
     growth_factor: float = 1.0
+    based_on_turn: int = 0
     columns: list[ColumnSpec] = Field(default_factory=list)
 
     @field_validator("columns", mode="before")
@@ -309,6 +315,12 @@ class SqlDraft(BaseModel):
         # A hint, never a reason to reject an otherwise good answer: drop what is not a usable entry.
         items = raw if isinstance(raw, list) else []
         return [c for c in items if isinstance(c, dict) and str(c.get("name") or "").strip()][:40]
+
+    @field_validator("based_on_turn", mode="before")
+    @classmethod
+    def sane_turn(cls, raw: object) -> int:
+        # Only a label on the answer: a model that leaves it out or garbles it must not cost the answer.
+        return raw if isinstance(raw, int) else 0
 
     @field_validator("growth_factor", mode="before")
     @classmethod
@@ -322,7 +334,10 @@ class SqlDraft(BaseModel):
     @classmethod
     def tidy_assumptions(cls, raw: object) -> list[str]:
         items = raw if isinstance(raw, list) else []
-        return [s.strip()[:240] for s in items if isinstance(s, str) and s.strip()][:4]
+        # "Building on turn 1 ..." is about the conversation's numbering, which the user never sees; the answer
+        # already names the question it follows.
+        kept = (s.strip()[:240] for s in items if isinstance(s, str) and s.strip() and not _TURN_NUMBER.search(s))
+        return list(kept)[:4]
 
     @field_validator("refusal_reason", mode="before")
     @classmethod
@@ -402,6 +417,7 @@ SQL_DRAFT_JSON_SCHEMA: dict = {
         "assumptions": {"type": "array", "items": {"type": "string"}},
         "refusal_reason": {"type": "string"},
         "growth_factor": {"type": "number"},
+        "based_on_turn": {"type": "integer"},
         "columns": {
             "type": "array",
             "items": {
@@ -428,6 +444,7 @@ SQL_DRAFT_JSON_SCHEMA: dict = {
         "refusal_reason",
         "growth_factor",
         "columns",
+        "based_on_turn",
     ],
     "additionalProperties": False,
 }

@@ -148,3 +148,8 @@ def test_the_prompt_tells_the_model_todays_date() -> None:
     assert "Today is Sunday, 2026-12-27." in pinned
     default = build_messages("Sales of December", [_match()], 100, dialect)[0]["content"]
     assert date.today().isoformat() in default
+
+
+def test_the_prompt_asks_for_assumptions_a_user_can_read() -> None:
+    prompt = build_messages("Top rooms", [_match()], 100, PostgresDialect("postgresql://x"))[0]["content"]
+    assert "never about turns" in prompt

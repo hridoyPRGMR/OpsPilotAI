@@ -311,37 +311,18 @@ def test_follow_up_history_reaches_the_prompt_and_the_retrieval_query() -> None:
     assert "films released in 2006" in system
     assert "SQL: SELECT * FROM film WHERE release_year = 2006" in system  # one line
     assert llm.calls[0][1]["content"] == "and their titles?"
-    assert retriever.last_query == "films released in 2006 and their titles?"
+    assert retriever.last_query == "and their titles?"  # searched alone: the earlier SQL brings its tables
+    assert res.json()["basedOnTurn"] == 0  # this model did not claim an earlier turn
 
 
-def test_a_self_contained_question_ignores_unrelated_history() -> None:
-    llm = FakeLlm([answer("SELECT title FROM film LIMIT 5")])
-    retriever = FakeRetriever([FILM])
-    generator = SqlGenerator(
-        retriever,  # type: ignore[arg-type]
-        llm,  # type: ignore[arg-type]
-        model="m",
-        temperature=0.0,
-        max_tokens=256,
-        max_attempts=1,
-        max_rows=100,
-        dialect=DIALECT,
-        default_top_k=5,
-    )
-    engine = Engine(dialect=None, catalog=None, retriever=None, generator=generator)  # type: ignore[arg-type]
-    app.dependency_overrides[get_engine] = lambda: engine
-    res = TestClient(app).post(
-        "/v1/sql/generate",
-        json={
-            "question": "show me the film report for august only by year",
-            "history": [{"question": "like an user searching for hotels for booking", "sql": None}],
-        },
-        headers=KEY,
-    )
-    assert res.status_code == 200
-    assert res.json()["usedHistory"] is False
-    assert "CONVERSATION" not in llm.calls[0][0]["content"]
-    assert retriever.last_query == "show me the film report for august only by year"
+@pytest.mark.parametrize(
+    ("claimed", "expected"), [(1, 1), (0, 0), (2, 0), (3, 0), (-1, 0)]
+)
+def test_the_turn_the_model_built_on_is_passed_on_only_if_it_was_answered(claimed: int, expected: int) -> None:
+    history = [{"question": "films of 2006", "sql": "SELECT 1"}, {"question": "cancelled ones", "asked": "Which?"}]
+    llm = FakeLlm([answer("SELECT title FROM film LIMIT 5", based_on_turn=claimed)])
+    res = make_client(llm).post("/v1/sql/generate", json={"question": "only 2007", "history": history}, headers=KEY)
+    assert res.json()["basedOnTurn"] == expected
 
 
 def _generate_with(history: list[dict], question: str) -> tuple[FakeLlm, FakeRetriever, dict]:
@@ -377,7 +358,7 @@ def test_a_message_after_a_question_back_reaches_the_model_with_both_to_judge() 
     assert "EITHER the answer to it OR a completely different question" in system
     assert llm.calls[0][1]["content"] == "Status 2 means cancelled"  # the user's own words, not a merged string
     assert retriever.last_query == "how many bookings were cancelled Status 2 means cancelled"
-    assert body["usedHistory"] is False  # the page must not claim "understood in light of" for a possible new question
+    assert body["basedOnTurn"] == 0  # the page must not claim "understood in light of" for a possible new question
 
 
 def test_an_unrelated_new_question_after_a_question_back_is_not_merged_into_the_old_one() -> None:
@@ -392,19 +373,6 @@ def test_only_the_last_turn_counts_as_waiting_for_a_reply() -> None:
     llm, _, _ = _generate_with(answered, "and their prices?")
     system = llm.calls[0][0]["content"]
     assert "THE LAST TURN WAS YOUR OWN QUESTION BACK" not in system
-
-
-def test_follow_up_cues_are_recognised() -> None:
-    from opspilot_ai_engine.generation import depends_on_history
-
-    for q in ["and their titles?", "only for 2026", "sort it by price", "what about last month", "by year",
-              "show them as a list", "same for hotels"]:
-        assert depends_on_history(q), q
-    for q in ["show me the booking report of august month only by year",
-              "total revenue per hotel for 2026",
-              "how many bookings were cancelled last month",
-              "like an user searching for hotels for booking"]:
-        assert not depends_on_history(q), q
 
 
 def test_the_models_presentation_hint_is_passed_on_and_unknown_values_become_auto() -> None:
@@ -571,3 +539,25 @@ def test_setup_status_names_the_kind_of_failure_but_never_the_host_or_user() -> 
     assert res.status_code == 200 and body["databaseOk"] is False
     assert body["databaseError"] == "Nothing is listening on that host and port."
     assert "10.1.2.3" not in res.text and "secretuser" not in res.text
+
+
+def test_each_model_call_logs_its_tokens_and_no_text(caplog: pytest.LogCaptureFixture) -> None:
+    llm = FakeLlm([answer("SELECT title FROM film LIMIT 5")])
+    create = llm.chat.completions.create
+
+    async def with_usage(**kwargs: Any) -> Any:
+        completion = await create(**kwargs)
+        completion.usage = SimpleNamespace(
+            prompt_tokens=3200, completion_tokens=250, total_tokens=3450,
+            prompt_tokens_details=SimpleNamespace(cached_tokens=1800),
+        )
+        return completion
+
+    llm.chat.completions.create = with_usage
+    history = [{"question": "films of Zanzibar", "sql": "SELECT 1"}]
+    with caplog.at_level("INFO", logger="opspilot_ai_engine.generation"):
+        make_client(llm).post("/v1/sql/generate", json={"question": "and their Quokkas?", "history": history}, headers=KEY)
+    line = next(r.getMessage() for r in caplog.records if r.getMessage().startswith("Tokens:"))
+    assert "input=3200 cached=1800 output=250 total=3450 attempt=1" in line
+    assert "turns=1" in line
+    assert "Zanzibar" not in line and "Quokkas" not in line

@@ -142,7 +142,7 @@
 <script>
 "use strict";
 const KEY_STORE = "opspilot.apiKey";
-const state = { key: sessionStorage.getItem(KEY_STORE) || "", running: false, abort: null, tables: [], tablesState: "idle", history: [], canCurate: false, pending: null, suggestions: [] };
+const state = { key: sessionStorage.getItem(KEY_STORE) || "", running: false, abort: null, tables: [], tablesState: "idle", history: [], canCurate: false, suggestions: [] };
 const MAX_HISTORY = 5;
 const $ = id => document.getElementById(id);
 const log = $("log"), input = $("input"), send = $("send");
@@ -194,6 +194,8 @@ $("key-form").addEventListener("submit", async e => {
     if (!res.ok) { $("key-err").textContent = `The server answered ${res.status}. Try again.`; return; }
     const session = await res.json().catch(() => ({}));
     state.canCurate = !!session.canCurate; offerSetup(session);
+    // Another key is another profile: what was asked under the old one is not sent along with its questions.
+    if (candidate !== state.key) state.history = [];
     state.key = candidate; sessionStorage.setItem(KEY_STORE, candidate);
     $("key-err").textContent = ""; dialog.close(); input.focus();
     loadTables();                                   // in the background: the UI is usable immediately
@@ -272,12 +274,12 @@ function addBot() {
     error: (err, question) => set(h("div", { class: "err", role: "alert" }, err.message),
       question ? h("div", { class: "actions" }, h("button", { class: "ghost", type: "button", onclick: () => submit(question) }, "Try again")) : null),
     result(res, question) {
+      // Every turn is remembered. After a question back the next message is sent as it is, and the model decides
+      // whether it is the reply or a new question.
+      if (res.turn) remember(res.turn);
       if (res.clarificationNeeded) {
-        // The next message is sent as it is, with this unanswered turn in the history: the model decides
-        // whether it answers the question or starts a new one.
-        state.pending = { question, asked: res.clarificationQuestion || "Could you add more detail?" };
         input.focus();
-        return set(h("div", { class: "note" }, state.pending.asked,
+        return set(h("div", { class: "note" }, res.clarificationQuestion || "Could you add more detail?",
           h("small", {}, "Type the missing detail, or ask something else.")));
       }
       if (res.refusal)
@@ -285,7 +287,6 @@ function addBot() {
           h("small", {}, "This app only reads your data. It cannot change it or reveal secrets.")));
       if (!res.success) return set(h("div", { class: "err" }, "No answer was produced for that question."));
       set(renderAnswer(res, question));
-      if (res.sql) { state.history.push({ question, sql: res.sql }); state.history = state.history.slice(-MAX_HISTORY); }
     },
   };
 }
@@ -424,9 +425,11 @@ async function httpError(res) {
   } catch { return { status: res.status, message: `Request failed (${res.status}).` }; }
 }
 
+// The server writes the note of each turn (res.turn); the page only keeps the latest ones and sends them back.
+function remember(turn) { state.history = [...state.history, turn].slice(-MAX_HISTORY); }
+
 async function ask(question, opts = {}) {
-  if (opts.fresh) { state.history = []; state.pending = null; }
-  const pending = state.pending; state.pending = null;   // an open question back is offered to this one request only
+  if (opts.fresh) state.history = [];
   addUser(question);
   const bot = addBot();
   bot.status("Sending…");
@@ -436,14 +439,18 @@ async function ask(question, opts = {}) {
     const res = await fetch("/api/query/stream", {
       method: "POST", signal: ctrl.signal,
       headers: { "Content-Type": "application/json", Accept: "text/event-stream", "X-Api-Key": state.key },
-      body: JSON.stringify({ question, history: pending ? [...state.history, { question: pending.question, asked: pending.asked }] : state.history }),
+      body: JSON.stringify({ question, history: state.history }),
     });
     if (!res.ok) throw Object.assign(new Error(), await httpError(res));
     let finished = false;
     for await (const evt of sseEvents(res)) {
       if (evt.name === "status") bot.status(evt.data.message);
       else if (evt.name === "result") { finished = true; bot.result(evt.data, question); }
-      else if (evt.name === "error") { finished = true; bot.error({ message: evt.data.message }, question); }
+      else if (evt.name === "error") {
+        finished = true; bot.error({ message: evt.data.message }, question);
+        // Not over an open question back: a retry of the reply must still find it waiting.
+        if (!state.history.at(-1)?.asked) remember({ question, outcome: "failed" });
+      }
     }
     if (!finished) bot.error({ message: "The connection closed before an answer arrived." }, question);
   } catch (e) {
@@ -472,7 +479,7 @@ function submit(text) {
 $("composer").addEventListener("submit", e => { e.preventDefault(); state.running ? state.abort?.abort() : submit(input.value); });
 input.addEventListener("input", autosize);
 input.addEventListener("keydown", e => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); if (!state.running) submit(input.value); } });
-$("clear-btn").addEventListener("click", () => { if (state.running) state.abort?.abort(); state.history = []; state.pending = null; log.replaceChildren(); renderEmpty(); });
+$("clear-btn").addEventListener("click", () => { if (state.running) state.abort?.abort(); state.history = []; log.replaceChildren(); renderEmpty(); });
 
 (async function init() {
   renderEmpty(); checkHealth(); setInterval(checkHealth, 60000);

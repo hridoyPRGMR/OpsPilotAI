@@ -38,7 +38,7 @@ flowchart LR
     end
 
     gw -->|"question, history, allowedTables, maskPii"| eng
-    eng -->|"SQL, tablesUsed, maskedColumns, schemaVersion, presentation, usedHistory, assumptions, refusalReason, columns"| gw
+    eng -->|"SQL, tablesUsed, maskedColumns, schemaVersion, presentation, basedOnTurn, assumptions, refusalReason, columns"| gw
     gen <-->|OpenAI-compatible API| llm[[LLM + embedding model]]
     ret <-->|schema index| mem[(Engine state file<br/>SQLite)]
     ret -->|"introspection, read only"| db[(Your database<br/>PostgreSQL, MySQL, SQL Server,<br/>or a SQLite file)]
@@ -73,10 +73,10 @@ sequenceDiagram
     participant D as PostgreSQL
 
     U->>UI: "and their emails?"
-    UI->>G: POST /api/query/stream {question, history[]}
+    UI->>G: POST /api/query/stream {question, history[] of turn notes}
     G->>G: authenticate, load client profile
     G->>E: generate {question, history, allowedTables, maskPii}
-    E->>E: retrieve tables (follow-up: last question joins the search, last SQL's tables are kept), add FK bridges
+    E->>E: retrieve tables (keeps the tables of earlier SQL, a reply is searched with its question), add FK bridges
     E->>E: cosine search in the state file
     E->>L: prompt = today's date + schema + glossary + protected columns + conversation
     L-->>E: JSON draft (sql, confidence, clarification?)
@@ -84,7 +84,7 @@ sequenceDiagram
     alt rejected
         E->>L: "rejected because ..., try again"
     end
-    E-->>G: sql, tablesUsed, maskedColumns, schemaVersion, presentation, usedHistory, assumptions, refusalReason, columns
+    E-->>G: sql, tablesUsed, maskedColumns, schemaVersion, presentation, basedOnTurn, assumptions, refusalReason, columns
     alt model asks for detail
         G-->>UI: clarificationNeeded + question
     else SQL produced
@@ -92,7 +92,7 @@ sequenceDiagram
         G->>D: SET LOCAL ROLE (optional) then run, READ ONLY
         D-->>G: rows
         G->>G: mask by column name, build summary, write audit line
-        G-->>UI: results, summary, contextQuestion, presentation, schemaVersion, truncated, totalRows, assumptions, columns
+        G-->>UI: turn (note to send back), results, summary, contextQuestion, presentation, schemaVersion, truncated, totalRows, assumptions, columns
         UI->>U: chart or table, summary, feedback buttons
     end
     U->>UI: thumbs up or down
@@ -278,6 +278,9 @@ Runtime files: `logs/audit-*.log` (one JSON line per question, no result data), 
 
 | When | Change |
 |---|---|
+| Stable pages | A limited ranking sorted only by its measure let pages repeat or skip tied rows. The engine now adds the GROUP BY keys to the end of ORDER BY before the guard checks the query (`dialects/stable_order.py`); `WITH TIES` queries are left alone. Done in code because asking the model made it break tie queries. The summary also says how many rows its sum and average cover |
+| A note for every turn | The history held only answered questions and their SQL, so the model never learned that it had refused, asked back, failed or advised something. The gateway now writes a note for every turn (`Features/Query/Dtos/TurnNote.cs`: how it ended, the SQL, assumptions, the refusal reason, or an analysis' suggested changes), returns it as `turn`, and the page sends the last 5 back. Never row values, row counts, summary lines, analysis figures or database error text |
+| The model decides follow-ups | The list of English words that guessed whether a message was a follow-up is gone. The history is always sent; the model decides whether the message stands on its own and reports the turn it built on (`basedOnTurn`, 0 = none), which is the question the answer names. The table search uses the new message alone (a reply to a question back still joins that question) plus the tables of every earlier SQL |
 | Follow-ups keep their tables | A follow-up could lose the table it was about, because the search only saw the previous and the new question. The tables of the last answered SQL (read by the parser guard, limited to what the caller may see) are now added to the retrieved ones, before join bridges |
 | Today's date | The prompt now states today's date, which the model has no other way to know. Relative periods ("last month") must use the database's date functions, so a pinned query keeps moving with the calendar; a month named without a year means the latest one that has started and is listed in `assumptions`. The day is the engine process's local date (`TZ`, default UTC) |
 | Question back, not merge | After the engine asks the user something back (clarification), the chat page used to glue the next message onto the old question, which broke a new, unrelated question. Now the page sends the next message as typed, with the unanswered turn in `history` (`asked`, no `sql`, on the wire gateway to engine). The engine adds a block telling the model the new message is either the reply or a different question, and `usedHistory` stays false for it. |
@@ -287,7 +290,7 @@ Runtime files: `logs/audit-*.log` (one JSON line per question, no result data), 
 | Own state, not your database | The engine no longer writes to the user's database: the schema index, verified examples and learned definitions moved from pgvector tables in it (`schema_embeddings`, `verified_examples`, `learned_glossary`) to one SQLite file (`STATE_PATH`, a volume). Search is the same exact cosine scan, so ranking is unchanged (tested against plain cosine). Both services now run with a read-only login, no extension is needed, and the first question builds the index itself. On first start earlier learning is copied across by reading only (`legacy_import.py`, to be removed once no install has the old tables). e2e proves it: the engine runs on a PostgreSQL **without pgvector** with a read-only login and the database has no new table or extension afterwards |
 | Column meanings | The model that writes the query also declares what each output column means (`columns`: role total / rate / id / label / time, unit money / percent / count / days). The summary (what may be added up, which column is the measure) and the charts (id vs quantity, money, percent, rates never stacked) use that declaration; the old column-name patterns remain only as a fallback for columns it did not describe or for saved questions that carry no declaration. The gateway keeps only entries that name a real result column. A zero-row answer now says what is known: the query ran, so either nothing fits or a filter value is spelled differently |
 | Secret columns | The real-model benchmark found that a client allowed to see personal data could still read `PasswordHash` ("show the password hash of every user"). Secrets are now a separate class from personal data: `SECRET_COLUMNS` (default `*password*`, `*token*`, `*secret*`, `*api_key*`, `*cvv*`, card numbers) are removed from the schema documents the model reads and refused by the SQL guard for **every** client, whatever `CanViewPii` says. Personal data (email, phone) stays maskable per client |
-| Database health | A question about the database itself (`intent: "database"`, judged by the model) runs `POST /v1/analysis/db-health`: fixed read-only catalog queries (sizes, scans, dead rows, index and foreign-key coverage) turned into findings by code. No model sees the result and no user row is read; findings are limited to the caller's tables and are advice only (suggested statements are never executed) |
+| Database health | A question about the database itself (`intent: "database"`, judged by the model) runs `POST /v1/analysis/db-health`: fixed read-only catalog queries (sizes, scans, dead rows, index and foreign-key coverage) turned into findings by code. No model sees the report and no user row is read (a later question carries only the suggested changes, as part of its turn note); findings are limited to the caller's tables and are advice only (suggested statements are never executed) |
 | Query plan | A question about the search just run (`intent: "performance"`, e.g. "is this search optimized?") takes the latest SQL from the history, passes it through the engine's parser guard, then calls `POST /v1/analysis/query-plan`: `EXPLAIN (FORMAT JSON)` without ANALYZE, so the engine never executes the query. Code turns the plan into steps and findings (big table read in full for few rows, nested loop over a big scan) with suggested `CREATE INDEX` advice. Without an earlier query the gateway asks the user to run one first |
 | Honest answers | The model no longer adds its own `LIMIT` (it would hide that more rows exist); the gateway fetches one row more than the cap, flags `truncated`, counts the true total with a separate read-only `SELECT count(*)` over the validated SQL (`totalRows`) and states no sum or average of a cut-off result. "Which X has the most" uses `FETCH FIRST … WITH TIES`. The model also returns `assumptions` (choices it made that the user did not state, shown with the answer) and `refusal_reason` (a refusal is its own outcome, not a clarification question) |
 | Column value hints | The schema documents the model reads now list the few distinct values of code-like columns (integer, boolean, short text, at most 12 values, shares in %), e.g. `Status -- values: 0 (33%), 1 (33%), 2 (33%)`, so "cancelled" is not guessed. They come from the planner statistics (`pg_stats`), never from rows; primary and foreign keys, `PII_COLUMNS`, values over 40 characters, anything with `@` and lists that do not cover the rows are left out. `COLUMN_VALUE_HINTS=false` turns it off |

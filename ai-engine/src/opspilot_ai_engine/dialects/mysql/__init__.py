@@ -82,6 +82,7 @@ def parse_url(url: str) -> dict:
 class MySqlDialect(Dialect):
     name = "mysql"
     display_name = "MySQL"
+    sqlglot_name = "mysql"
     syntax_rule = (
         "Use MySQL 8 syntax. Copy table and column names EXACTLY as written in the schema, wrapped in backticks "
         "(`Bookings`.`Total`): table names are case-sensitive. Text values go in single quotes. Dates: DATE_FORMAT(col, "

@@ -261,36 +261,32 @@ def test_response_has_camel_case_masked_columns() -> None:
     assert "maskedColumns" in post(c).json()
 
 
-# ── Follow-ups keep the earlier tables ────────────────────────────────────────
+# ── Earlier queries keep their tables ────────────────────────────────────────
 
 
-def _follow_up(history: list[dict], question: str, visibility: SchemaVisibility | None = None) -> list[str]:
+def _carried(history: list[dict], visibility: SchemaVisibility | None = None) -> list[str]:
     llm = FakeLlm([answer('SELECT "Id" FROM "Users"', tables=["Users"])])
     c, retriever = client(llm, ["Users"], FakeCatalog(visibility))
-    assert post(c, question=question, history=history).status_code == 200
+    assert post(c, question="only the paid ones", history=history).status_code == 200
     return retriever.last_include
 
 
 SALES = {"question": "sales of December", "sql": 'SELECT sum("Total") FROM "Bookings"'}
+PEOPLE = {"question": "how many users", "sql": 'SELECT count(*) FROM "Users"'}
 
 
-def test_a_follow_up_keeps_the_tables_of_the_previous_sql() -> None:
-    assert _follow_up([SALES], "only the paid ones") == ["Bookings"]
+def test_every_earlier_query_keeps_its_tables_latest_first() -> None:
+    assert _carried([SALES, PEOPLE]) == ["Users", "Bookings"]
 
 
-def test_the_last_answered_turn_counts_when_the_latest_one_is_a_question_back() -> None:
+def test_a_question_back_does_not_lose_the_tables_before_it() -> None:
     asked = {"question": "only the paid ones", "asked": "Which status means paid?"}
-    assert _follow_up([SALES, asked], "status 1") == ["Bookings"]
-
-
-def test_a_standalone_question_carries_no_tables() -> None:
-    assert _follow_up([SALES], "who signed up this year") == []
+    assert _carried([SALES, asked]) == ["Bookings"]
 
 
 def test_history_cannot_bring_in_a_table_the_caller_may_not_see() -> None:
-    visibility = SchemaVisibility.build(["Users"], [], SchemaNotes())
-    assert _follow_up([SALES], "only the paid ones", visibility) == []
+    assert _carried([SALES], SchemaVisibility.build(["Users"], [], SchemaNotes())) == []
 
 
 def test_history_sql_the_guard_refuses_adds_nothing() -> None:
-    assert _follow_up([{"question": "x y z w", "sql": 'DELETE FROM "Bookings"'}], "and for them?") == []
+    assert _carried([{"question": "x y z w", "sql": 'DELETE FROM "Bookings"'}]) == []

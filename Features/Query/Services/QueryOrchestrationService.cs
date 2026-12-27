@@ -134,7 +134,7 @@ public sealed class QueryOrchestrationService(
                 ConfidenceScore       = generation.ConfidenceScore,
                 ClarificationNeeded   = true,
                 ClarificationQuestion = generation.ClarificationQuestion,
-                ContextQuestion       = generation.UsedHistory && history is { Count: > 0 } ? history[^1].Question : null
+                ContextQuestion       = ContextOf(generation, history)
             };
         }
 
@@ -171,6 +171,7 @@ public sealed class QueryOrchestrationService(
             {
                 Success         = true,
                 Message         = "Query plan analysis.",
+                Analysis        = "query plan",
                 ConfidenceScore = generation.ConfidenceScore,
                 Rows            = plan.Tables.Cast<object>().ToList(),
                 RowCount        = plan.Tables.Count,
@@ -194,6 +195,7 @@ public sealed class QueryOrchestrationService(
             {
                 Success         = true,
                 Message         = "Database health analysis.",
+                Analysis        = "database health",
                 RelevantTables  = report.Tables.Select(t => t.GetValueOrDefault("table")?.ToString() ?? "").Where(n => n.Length > 0).ToList(),
                 ConfidenceScore = generation.ConfidenceScore,
                 Rows            = report.Tables.Cast<object>().ToList(),
@@ -213,7 +215,7 @@ public sealed class QueryOrchestrationService(
         sqlSeen(generatedSql);
         logger.LogInformation("SQL generated: {Sql}", generatedSql);
 
-        var context = generation.UsedHistory && history is { Count: > 0 } ? history[^1].Question : null;
+        var context = ContextOf(generation, history);
         Task<TextToSqlResult> Run(string sql, EngineGenerateSqlResponse g) => ValidateAndRunAsync(
             sql, client, g.RelevantTables, g.TablesUsed, g.ConfidenceScore,
             g.MaskedColumns, g.SchemaVersion, g.Model, context, g.Presentation, g.Columns, progress, cancellationToken);
@@ -331,4 +333,10 @@ public sealed class QueryOrchestrationService(
             Presentation    = presentation
         };
     }
+
+    /// <summary>The earlier question the model says this answer builds on, if it names one that was sent.</summary>
+    private static string? ContextOf(EngineGenerateSqlResponse generation, IReadOnlyList<ConversationTurn>? history) =>
+        history is not null && generation.BasedOnTurn >= 1 && generation.BasedOnTurn <= history.Count
+            ? history[generation.BasedOnTurn - 1].Question
+            : null;
 }

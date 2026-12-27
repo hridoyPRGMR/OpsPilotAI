@@ -15,6 +15,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
 from opspilot_ai_engine.contracts import Relationship, TableInfo
+from opspilot_ai_engine.dialects.stable_order import stable_order
 from opspilot_ai_engine.sql_safety import GuardResult, SqlPolicy
 
 # What a check can say about a column's stored values: (table, column, values, share of rows each one holds).
@@ -52,6 +53,12 @@ class Dialect(ABC):
     default_schema: str  # "public": where the user's tables are unless DB_SCHEMA says otherwise
     # One prompt rule about syntax and naming for this database.
     syntax_rule: str
+    sqlglot_name: str | None = None  # how sqlglot names this SQL; None leaves the model's text as it is
+
+    def stable_order(self, sql: str) -> str:
+        """``sql`` with one fixed order for rows that are paged through (see ``stable_order.py``)."""
+        return stable_order(sql, self.sqlglot_name)
+
     # How to write "the top row, and every row tied with it" in this database.
     ties_syntax: str
     # Column data types that can hold a status, type or flag code (for value hints).

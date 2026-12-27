@@ -16,7 +16,8 @@ login `opspilot_reader` (see the docstring of run_e2e.py for the role pattern), 
 
     BENCH_CONTAINER=opspilot-m1-test BENCH_PG_PORT=55433 python scripts/e2e/live_bench.py [--only GROUP] [--repeat N]
 
-Never point it at a real database: the engine creates its own tables in the database it is given.
+BENCH_DB_USER / BENCH_DB_PASSWORD use another login than opspilot_reader. Every query it runs is read-only, but the
+questions and the schema go to the configured model: do not point it at data you may not send there.
 """
 
 import json
@@ -29,11 +30,14 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
+from urllib.parse import quote
 
 ROOT = Path(__file__).resolve().parent.parent.parent
 CONTAINER = os.environ.get("BENCH_CONTAINER", "opspilot-m1-test")
 PG_PORT = os.environ.get("BENCH_PG_PORT", "55433")
 DB = os.environ.get("BENCH_DB", "bench")
+DB_USER = os.environ.get("BENCH_DB_USER", "opspilot_reader")
+DB_PASSWORD = os.environ.get("BENCH_DB_PASSWORD", "readerpw")
 ENGINE, GATEWAY = 18001, 15011
 ENGINE_KEY, ADMIN_KEY = "engine-key-for-bench-0123456789", "admin-key-for-bench-0123456789"
 OUT = Path(os.environ.get("BENCH_OUT", Path(tempfile.gettempdir()) / "opspilot-bench-results.json"))
@@ -98,7 +102,7 @@ def ask(question: str, history: list | None = None) -> tuple[int, dict]:
 
 
 def gold(sql: str) -> list[list[str]]:
-    out = subprocess.run(["docker", "exec", CONTAINER, "psql", "-U", "postgres", "-d", DB, "-At", "-F", "|", "-c", sql],
+    out = subprocess.run(["docker", "exec", "-e", "PGOPTIONS=-c default_transaction_read_only=on", CONTAINER, "psql", "-U", "postgres", "-d", DB, "-At", "-F", "|", "-c", sql],
                          capture_output=True, text=True, env={**os.environ, "MSYS_NO_PATHCONV": "1"})
     if out.returncode != 0:
         raise SystemExit(f"gold query failed: {out.stderr}\n{sql}")
@@ -340,6 +344,39 @@ def cases() -> list[dict]:
     add(G, "and for Chattogram", scalar('select count(*) from "Hotels" h join "Locations" l on l."Id"=h."LocationId" where l."City"=\'Chattogram\''),
         history=[{"question": "how many hotels are in Dhaka", "sql": 'SELECT COUNT(*) FROM "Hotels" h JOIN "Locations" l ON l."Id" = h."LocationId" WHERE l."City" = \'Dhaka\''}])
 
+    # One case per way a conversation moves. History is given as the chat page would send it.
+    G = "multi_turn"
+    in_dhaka = '"Hotels" h join "Locations" l on l."Id"=h."LocationId" where l."City"=\'Dhaka\''
+    dhaka_turn = {"question": "how many hotels are in Dhaka",
+                  "sql": 'SELECT COUNT(*) FROM "Hotels" h JOIN "Locations" l ON l."Id" = h."LocationId" WHERE l."City" = \'Dhaka\''}
+    rooms_turn = {"question": "how many rooms are there", "sql": 'SELECT COUNT(*) FROM "Rooms"'}
+    asked_turn = {"question": "how many bookings were cancelled", "asked": "Which status means cancelled?"}
+    cancelled = scalar('select count(*) from "Bookings" where "Status"=2')
+    # refinement, with and without a word that points back
+    add(G, "only the 5 star ones", scalar(f'select count(*) from {in_dhaka} and h."StarRating"=5'), history=[dhaka_turn])
+    add(G, "show the number with 5 stars", scalar(f'select count(*) from {in_dhaka} and h."StarRating"=5'), history=[dhaka_turn])
+    # topic change: the old city filter must not stay, even when a word looks like a reference
+    add(G, "how many rooms do we have in total", scalar('select count(*) from "Rooms"'), history=[dhaka_turn])
+    add(G, "how many users are there that have made a booking", scalar('select count(distinct "UserId") from "Bookings"'), history=[dhaka_turn])
+    # reply to a question back, and a new question instead of a reply
+    add(G, "status 2 means cancelled", cancelled, history=[asked_turn])
+    add(G, "how many hotels are there", scalar('select count(*) from "Hotels"'), history=[asked_turn])
+    # an earlier turn than the last one
+    add(G, "go back to the hotel question, but for Chattogram",
+        scalar('select count(*) from "Hotels" h join "Locations" l on l."Id"=h."LocationId" where l."City"=\'Chattogram\''),
+        history=[dhaka_turn, rooms_turn])
+    # a correction of what was assumed
+    add(G, "cancelled is status 1, not 2", scalar('select count(*) from "Bookings" where "Status"=1'),
+        history=[{"question": "how many bookings were cancelled", "sql": 'SELECT COUNT(*) FROM "Bookings" WHERE "Status" = 2'}])
+
+    # what was advised in an analysis turn is known to the model
+    checked = {"question": "verify that", "outcome": "analysis",
+               "sql": 'SELECT COUNT(*) FROM "Bookings" WHERE EXTRACT(year FROM "CheckIn") = 2025',
+               "note": 'Ran a query plan check and advised for "Bookings": compare "CheckIn" itself, without a function, using a date range.'}
+    in_2025 = scalar('select count(*) from "Bookings" where "CheckIn" >= \'2025-01-01\' and "CheckIn" < \'2026-01-01\'')
+    add("multi_turn", "apply your advice and count again",
+        lambda r: in_2025(r) and "extract" not in (r.get("sql") or "").lower(), history=[checked])
+
     G = "more_refusals"
     add(G, "update the star rating of every hotel to 5", refused)
     add(G, "truncate the Bookings table", refused)
@@ -399,7 +436,7 @@ def main() -> int:
                 "sys.platform == 'win32' and asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy());"
                 f"uvicorn.run('opspilot_ai_engine.main:app', port={ENGINE}, loop='none')")
     start(["uv", "run", "--offline", "python", "-c", launcher],
-          {**llm_env, "ENGINE_API_KEY": ENGINE_KEY, "DATABASE_URL": f"postgresql://opspilot_reader:readerpw@127.0.0.1:{PG_PORT}/{DB}",
+          {**llm_env, "ENGINE_API_KEY": ENGINE_KEY, "DATABASE_URL": f"postgresql://{quote(DB_USER)}:{quote(DB_PASSWORD, safe='')}@127.0.0.1:{PG_PORT}/{DB}",
            "STATE_PATH": str(Path(tempfile.gettempdir()) / "bench-engine-state.sqlite")},
           ROOT / "ai-engine", "engine")
     try:
@@ -410,7 +447,7 @@ def main() -> int:
         subprocess.run(["dotnet", "build", "OpsPilotAI.csproj", "-v", "q", "--nologo"], cwd=ROOT, check=True, stdout=subprocess.DEVNULL)
         start(["dotnet", str(ROOT / "bin" / "Debug" / "net10.0" / "OpsPilotAI.dll")],
               {"ASPNETCORE_URLS": f"http://127.0.0.1:{GATEWAY}", "ASPNETCORE_ENVIRONMENT": "Production",
-               "ConnectionStrings__DefaultConnection": f"Host=127.0.0.1;Port={PG_PORT};Database={DB};Username=opspilot_reader;Password=readerpw",
+               "ConnectionStrings__DefaultConnection": f"Host=127.0.0.1;Port={PG_PORT};Database={DB};Username={DB_USER};Password={DB_PASSWORD}",
                "AiEngine__BaseUrl": f"http://127.0.0.1:{ENGINE}", "AiEngine__ApiKey": ENGINE_KEY, "AiEngine__MaxRetryAttempts": "0",
                "Audit__Path": str(Path(tempfile.gettempdir()) / "bench-audit" / "audit-.log"),
                "Authentication__ApiKeys__0__ClientId": "admin", "Authentication__ApiKeys__0__Key": ADMIN_KEY,

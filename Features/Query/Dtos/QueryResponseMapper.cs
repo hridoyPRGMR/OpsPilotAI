@@ -25,5 +25,6 @@ public static class QueryResponseMapper
         Assumptions:           result.Assumptions.Count > 0 ? result.Assumptions : null,
         Refusal:               result.Refusal,
         Ordered:               result.Ordered,
-        Columns:               result.Columns.Count > 0 ? result.Columns : null);
+        Columns:               result.Columns.Count > 0 ? result.Columns : null,
+        Turn:                  TurnNote.From(question, result));
 }

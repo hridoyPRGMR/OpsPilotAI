@@ -13,7 +13,9 @@ public sealed record EngineQuestionRequest(
     string? FailedSql = null,
     string? FailedError = null);
 
-public sealed record EngineHistoryTurn(string Question, string? Sql, string? Asked = null);
+public sealed record EngineHistoryTurn(
+    string Question, string? Sql, string? Asked = null,
+    string? Outcome = null, string? Note = null, IReadOnlyList<string>? Assumptions = null);
 
 public sealed record EngineGenerateSqlResponse(
     string? Sql,
@@ -27,7 +29,7 @@ public sealed record EngineGenerateSqlResponse(
     IReadOnlyList<string>? MaskedColumns = null,
     string? SchemaVersion = null,
     string? Presentation = null,
-    bool UsedHistory = false,
+    int BasedOnTurn = 0,
     string? Intent = null,
     IReadOnlyList<string>? Assumptions = null,
     string? RefusalReason = null,

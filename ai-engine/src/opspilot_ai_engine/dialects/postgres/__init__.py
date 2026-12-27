@@ -46,6 +46,7 @@ class PostgresDialect(Dialect):
     name = "postgresql"
     display_name = "PostgreSQL"
     default_schema = "public"
+    sqlglot_name = "postgres"
     syntax_rule = (
         "Use standard PostgreSQL syntax. Copy table and column names EXACTLY as written in the schema, including the "
         'double quotes: a name shown as "Bookings" must be written "Bookings" (unquoted, Postgres lowercases it and '

@@ -102,6 +102,7 @@ public sealed class FakeEngine : IAiEngineClient
     public ClientProfile? LastProfile { get; private set; }
 
     public IReadOnlyList<ConversationTurn>? LastHistory { get; private set; }
+    public int? BasedOnTurn { get; set; } // null = the last turn
 
     public List<(string Question, string Sql, string? Version)> Examples { get; } = [];
     public List<(string Term, string Definition)> Terms { get; } = [];
@@ -134,7 +135,7 @@ public sealed class FakeEngine : IAiEngineClient
     {
         LastProfile = profile;
         LastHistory = history;
-        return Task.FromResult(new EngineGenerateSqlResponse(Sql, ["Users"], ["Users"], 0.9, false, null, 1, "fake-model", Masked, "v123", "comparison", history is { Count: > 0 }));
+        return Task.FromResult(new EngineGenerateSqlResponse(Sql, ["Users"], ["Users"], 0.9, false, null, 1, "fake-model", Masked, "v123", "comparison", BasedOnTurn ?? history?.Count ?? 0));
     }
 
     public EngineSetupStatus? Status { get; set; } = new(true, null, "public", 3, 3, "fake-llm", null, "fake-embed", 8);
@@ -358,6 +359,29 @@ public class ApiTests(GatewayFactory factory) : IClassFixture<GatewayFactory>
         Assert.Equal("v123", json.GetProperty("schemaVersion").GetString());
         Assert.Equal("fake-model", json.GetProperty("model").GetString());
         Assert.StartsWith("2 rows.", json.GetProperty("summary").GetString());
+    }
+
+    [Fact]
+    public async Task The_answer_names_the_turn_the_model_built_on_not_just_the_last_one()
+    {
+        factory.Engine.BasedOnTurn = 1;
+        var body = JsonSerializer.Serialize(new
+        {
+            question = "and their emails?",
+            history = new[] { new { question = "who stayed in room 101?", sql = "SELECT 1" }, new { question = "how many rooms?", sql = "SELECT 2" } },
+        });
+        var res = await factory.ClientFor(GatewayFactory.AdminKey)
+            .PostAsync("/api/query", new StringContent(body, Encoding.UTF8, "application/json"));
+        res.EnsureSuccessStatusCode();
+        var json = JsonDocument.Parse(await res.Content.ReadAsStringAsync()).RootElement;
+
+        Assert.Equal("who stayed in room 101?", json.GetProperty("contextQuestion").GetString());
+        Assert.Equal("comparison", json.GetProperty("presentation").GetString());   // the engine's hint reaches the browser
+        Assert.Equal("who stayed in room 101?", factory.Engine.LastHistory![0].Question);
+        Assert.Equal("v123", json.GetProperty("schemaVersion").GetString());
+        Assert.Equal("fake-model", json.GetProperty("model").GetString());
+        Assert.StartsWith("2 rows.", json.GetProperty("summary").GetString());
+        factory.Engine.BasedOnTurn = null;
     }
 
     [Fact]

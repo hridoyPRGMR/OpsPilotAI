@@ -161,6 +161,7 @@
   ],
   "and their names": [
     {
+      "based_on_turn": 1,
       "sql": "SELECT \"Name\" FROM \"Users\" LIMIT 10",
       "tables": [
         "Users"

@@ -53,6 +53,7 @@ class SqliteDialect(Dialect):
     name = "sqlite"
     display_name = "SQLite"
     default_schema = "main"
+    sqlglot_name = "sqlite"
     syntax_rule = (
         "Use SQLite syntax. Copy table and column names EXACTLY as written in the schema, including any double "
         "quotes. Dates are stored as text ('2024-05-31' or '2024-05-31 14:30:00'): use date(), datetime() and "
