@@ -6,6 +6,7 @@ import re
 from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass, field
+from datetime import date
 from typing import Any
 
 from openai import (
@@ -63,7 +64,7 @@ RULES (strictly enforced):
 
 14. refusal_reason is a short sentence when the request asks to change, delete or create data, to reveal passwords, tokens or other secrets, or is otherwise something you must not do. Then leave sql_query empty and set clarification_needed to false. Otherwise it is an empty string. A refusal is not a question: never use clarification for it.
 
-15. For "per month", "over time", "last N months", "this year" and similar, group and filter on the date the business event happened (check-in, order date, payment date, start date), NOT on a bookkeeping column such as CreatedAt or UpdatedAt, unless the user asks about when records were created. Say which date column you used in assumptions.
+15. For "per month", "over time", "last N months", "this year" and similar, group and filter on the date the business event happened (check-in, order date, payment date, start date), NOT on a bookkeeping column such as CreatedAt or UpdatedAt, unless the user asks about when records were created. Say which date column you used in assumptions. Filter dates with a range on the column itself (column >= first day AND column < first day of the next period); never wrap a filtered column in a function (EXTRACT, YEAR, DATE_TRUNC, strftime, CAST), which stops its index being used.
 
 16. columns describes EVERY column your query returns, by its output name (the alias). role: "total" = an amount that makes sense when added up (a count, revenue, nights, quantity); "rate" = a value that must NOT be added up (an average, rating, ratio, share, a price per night, a minimum or maximum); "id" = an identifier or code (keys, ids, a status or type code, a year); "label" = a name or category; "time" = a date or time. unit: "money" for amounts of money, "percent" for percentages and shares, "count" for counts, "days" for durations in days, otherwise "none". Use [] only when sql_query is empty.
 
@@ -71,6 +72,16 @@ Respond with a JSON object containing: sql_query, tables_used, confidence_score,
 
 ### SCHEMA ###
 {schema}{extras}"""
+
+# The model has no clock. Relative periods stay as database functions so a pinned query does not freeze on today's date.
+_TODAY_BLOCK = """
+
+### TODAY ###
+Today is {weekday}, {today}.
+- For periods relative to now ("today", "this month", "last 30 days") use the database's current-date functions,
+  not a typed date, so the query is still right when it is run again later.
+- A month or quarter named without a year ("December") means the most recent one that has already started. Write
+  its dates out and state the year in assumptions."""
 
 _GLOSSARY_BLOCK = """
 
@@ -94,6 +105,15 @@ its SQL with the requested change. Ask for clarification only when even the most
 reference.
 {turns}"""
 
+_REPLY_BLOCK = """
+
+### THE LAST TURN WAS YOUR OWN QUESTION BACK TO THE USER ###
+The new message is EITHER the answer to it OR a completely different question.
+- If it answers it (it gives the missing meaning, value or period), answer the original question using that
+  detail, and do not ask again for what was just given.
+- If it is a different question, ignore the unanswered turn completely: answer only the new message, never
+  mix the two together, and do not mention the earlier one."""
+
 
 _EXAMPLES_BLOCK = """
 
@@ -115,7 +135,14 @@ def format_history(history: Sequence[HistoryTurn]) -> str:
         lines.append(f"{number}. Question: {' '.join(turn.question.split())}")
         if turn.sql:
             lines.append(f"   SQL: {' '.join(turn.sql.split())}")
+        elif turn.asked:
+            lines.append(f"   You asked the user back: {' '.join(turn.asked.split())}  (not answered yet)")
     return "\n".join(lines)
+
+
+def awaiting_reply(history: Sequence[HistoryTurn]) -> bool:
+    """True when the last turn is a question the engine put back to the user and the new message follows it."""
+    return bool(history) and not history[-1].sql and bool(history[-1].asked)
 
 
 # Words that point back at an earlier answer ("their", "that", "the same", "instead"), anywhere in the question...
@@ -128,9 +155,14 @@ _REFERENCES = re.compile(
 _OPENERS = re.compile(r"^\s*(and|but|also|now|then|only|just|what about|how about|sort|filter|group|break|show them)\b", re.IGNORECASE)
 
 
-def depends_on_history(question: str) -> bool:
+def depends_on_history(question: str, history: Sequence[HistoryTurn] = ()) -> bool:
     """A question that stands on its own is answered on its own; mixing in an unrelated earlier one misleads
-    both the table search and the model. Very short, reference-like or continuing questions are follow-ups."""
+    both the table search and the model. Very short, reference-like or continuing questions are follow-ups.
+
+    The exception is a message that follows a question the engine asked back: whether it is the reply or a new
+    question cannot be told from its words ("Status 2 means cancelled"), so the model gets both and decides."""
+    if awaiting_reply(history):
+        return True
     return len(question.split()) <= 3 or bool(_REFERENCES.search(question) or _OPENERS.search(question))
 
 
@@ -149,9 +181,11 @@ def build_messages(
     protected: Sequence[str] = (),
     history: Sequence[HistoryTurn] = (),
     examples: Sequence[Example] = (),
+    today: date | None = None,
 ) -> list[dict[str, str]]:
     schema = "\n\n".join(m.schema_text for m in matches)
-    extras = ""
+    today = today or date.today()  # the process's local date: set TZ to move the day boundary
+    extras = _TODAY_BLOCK.format(weekday=today.strftime("%A"), today=today.isoformat())
     if glossary.strip():
         extras += _GLOSSARY_BLOCK.format(glossary=glossary.strip())
     if protected:
@@ -160,6 +194,8 @@ def build_messages(
         extras += _EXAMPLES_BLOCK.format(examples=format_examples(examples))
     if history:
         extras += _HISTORY_BLOCK.format(turns=format_history(history))
+        if awaiting_reply(history):
+            extras += _REPLY_BLOCK
     system = _SYSTEM_TEMPLATE.format(
         max_rows=max_rows,
         min_conf=MIN_CONFIDENCE,
@@ -257,17 +293,36 @@ class SqlGenerator:
         shown = {t.table_name for t in (await self._catalog.snapshot()).tables}
         return frozenset(shown if allowed is None else shown & set(allowed))
 
+    async def _previous_tables(
+        self, history: Sequence[HistoryTurn], visible: frozenset[str] | None
+    ) -> list[str]:
+        """Tables of the last answered turn: "only the paid ones" rewrites that SQL without naming its tables."""
+        sql = next((turn.sql for turn in reversed(history) if turn.sql), None)
+        if sql is None or self._catalog is None or not visible:
+            return []
+        policy, _ = await self._policy_for(sorted(visible), False)  # only reads the names; nothing is run
+        try:
+            return list(self._dialect.enforce(sql, policy).relations)
+        except UnsafeSqlError:  # history comes from the client: SQL the guard refuses adds nothing
+            return []
+
     async def _relevant_schema(
-        self, question: str, top_k: int | None, tables: frozenset[str] | None = None
+        self,
+        question: str,
+        top_k: int | None,
+        tables: frozenset[str] | None = None,
+        history: Sequence[HistoryTurn] = (),
     ) -> list[SchemaMatch]:
+        """The tables for the prompt. ``history`` holds the turns this question builds on, if any."""
         if tables is not None and not tables:
             raise EngineError(
                 Stage.SCHEMA_RETRIEVAL, "No tables are available to this API client.", 403
             )
-        if tables is None:
-            matches = await self._retriever.retrieve(question, top_k or self._default_top_k)
-        else:
-            matches = await self._retriever.retrieve(question, top_k or self._default_top_k, tables)
+        previous = await self._previous_tables(history, tables)
+        extra: dict[str, Any] = {"include": previous} if previous else {}
+        matches = await self._retriever.retrieve(
+            retrieval_query(question, history), top_k or self._default_top_k, tables, **extra
+        )
         if not matches:
             raise EngineError(
                 Stage.SCHEMA_RETRIEVAL,
@@ -372,9 +427,9 @@ class SqlGenerator:
         mask_pii: bool = False,
         history: Sequence[HistoryTurn] = (),
     ) -> PromptPreview:
-        history = history if depends_on_history(question) else ()
+        history = history if depends_on_history(question, history) else ()
         tables = await self._visible_tables(allowed_tables)
-        matches = await self._relevant_schema(retrieval_query(question, history), top_k, tables)
+        matches = await self._relevant_schema(question, top_k, tables, history)
         _, glossary, protected = await self._policy(matches, mask_pii)
         examples, learned = await self._learned(question, history, tables, mask_pii)
         system, user = build_messages(
@@ -512,9 +567,9 @@ class SqlGenerator:
         failed_sql: str | None = None,
         failed_error: str | None = None,
     ) -> GenerateSqlResponse:
-        history = history if depends_on_history(question) else ()
+        history = history if depends_on_history(question, history) else ()
         tables = await self._visible_tables(allowed_tables)
-        matches = await self._relevant_schema(retrieval_query(question, history), top_k, tables)
+        matches = await self._relevant_schema(question, top_k, tables, history)
         policy, glossary, protected = await self._policy(matches, mask_pii)
         examples, learned = await self._learned(question, history, tables, mask_pii)
         known_tables = {m.table_name.lower(): m.table_name for m in matches}
@@ -604,7 +659,7 @@ class SqlGenerator:
                 model=used_model,
                 schema_version=(await self._catalog.snapshot()).version if self._catalog else None,
                 presentation=draft.presentation,
-                used_history=bool(history),
+                used_history=bool(history) and not awaiting_reply(history),
                 intent=draft.intent,
                 assumptions=draft.assumptions,
                 refusal_reason=draft.refusal_reason,

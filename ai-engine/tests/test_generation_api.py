@@ -25,7 +25,10 @@ class FakeRetriever:
     def __init__(self, matches: list[SchemaMatch]) -> None:
         self.matches = matches
 
-    async def retrieve(self, question: str, top_k: int, tables: Any = None) -> list[SchemaMatch]:
+    async def retrieve(
+        self, question: str, top_k: int, tables: Any = None, include: Any = ()
+    ) -> list[SchemaMatch]:
+        self.last_include = list(include)
         self.last_tables = tables
         self.last_query = question
         return self.matches[:top_k]
@@ -339,6 +342,56 @@ def test_a_self_contained_question_ignores_unrelated_history() -> None:
     assert res.json()["usedHistory"] is False
     assert "CONVERSATION" not in llm.calls[0][0]["content"]
     assert retriever.last_query == "show me the film report for august only by year"
+
+
+def _generate_with(history: list[dict], question: str) -> tuple[FakeLlm, FakeRetriever, dict]:
+    llm = FakeLlm([answer("SELECT title FROM film LIMIT 5")])
+    retriever = FakeRetriever([FILM])
+    generator = SqlGenerator(
+        retriever,  # type: ignore[arg-type]
+        llm,  # type: ignore[arg-type]
+        model="m",
+        temperature=0.0,
+        max_tokens=256,
+        max_attempts=1,
+        max_rows=100,
+        dialect=DIALECT,
+        default_top_k=5,
+    )
+    engine = Engine(dialect=None, catalog=None, retriever=None, generator=generator)  # type: ignore[arg-type]
+    app.dependency_overrides[get_engine] = lambda: engine
+    res = TestClient(app).post("/v1/sql/generate", json={"question": question, "history": history}, headers=KEY)
+    assert res.status_code == 200
+    return llm, retriever, res.json()
+
+
+ASKED_BACK = [{"question": "how many bookings were cancelled", "asked": "Which status means cancelled?"}]
+
+
+def test_a_message_after_a_question_back_reaches_the_model_with_both_to_judge() -> None:
+    # Nothing in "Status 2 means cancelled" says it is a reply, so the words are not used to decide.
+    llm, retriever, body = _generate_with(ASKED_BACK, "Status 2 means cancelled")
+    system = llm.calls[0][0]["content"]
+    assert "how many bookings were cancelled" in system
+    assert "You asked the user back: Which status means cancelled?" in system
+    assert "EITHER the answer to it OR a completely different question" in system
+    assert llm.calls[0][1]["content"] == "Status 2 means cancelled"  # the user's own words, not a merged string
+    assert retriever.last_query == "how many bookings were cancelled Status 2 means cancelled"
+    assert body["usedHistory"] is False  # the page must not claim "understood in light of" for a possible new question
+
+
+def test_an_unrelated_new_question_after_a_question_back_is_not_merged_into_the_old_one() -> None:
+    llm, _, _ = _generate_with(ASKED_BACK, "Which five rooms earn the most?")
+    system, user = llm.calls[0][0]["content"], llm.calls[0][1]["content"]
+    assert user == "Which five rooms earn the most?"
+    assert "ignore the unanswered turn completely" in system
+
+
+def test_only_the_last_turn_counts_as_waiting_for_a_reply() -> None:
+    answered = [*ASKED_BACK, {"question": "rooms by type", "sql": "SELECT 1"}]
+    llm, _, _ = _generate_with(answered, "and their prices?")
+    system = llm.calls[0][0]["content"]
+    assert "THE LAST TURN WAS YOUR OWN QUESTION BACK" not in system
 
 
 def test_follow_up_cues_are_recognised() -> None:

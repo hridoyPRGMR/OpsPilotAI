@@ -115,3 +115,20 @@ def test_a_growth_question_projects_sizes_and_says_it_is_a_projection() -> None:
     assert "At 10x the data, Bookings would grow" in report.summary and "1 table would pass 1 GB (Bookings)" in report.summary
     assert "projection" in report.summary and "not a load test" in report.summary
     assert report.tables[0]["rows_at_10x"] == 4_000_000 and report.tables[0]["size_mb_at_10x"] > 1000
+
+
+def test_a_column_wrapped_in_a_function_gets_no_plain_index_advice() -> None:
+    from opspilot_ai_engine.dialects.postgres.plan import _split_filter
+
+    for text in (
+        """(EXTRACT(year FROM "CheckIn") = '2025'::numeric)""",
+        """(date_trunc('month'::text, "CheckIn") = '2025-12-01 00:00:00'::timestamp without time zone)""",
+        """(("CheckIn")::date = '2025-12-01'::date)""",
+        """(lower(("CheckIn")::text) = 'x'::text)""",
+    ):
+        assert _split_filter(text) == ([], "CheckIn"), text
+    assert _split_filter("""((EXTRACT(year FROM "CheckIn") = '2025'::numeric) AND ("UserId" = 5))""") == (
+        ["UserId"],
+        "CheckIn",
+    )
+    assert _split_filter("""(("Name")::text = 'x'::text)""") == (["Name"], "")  # a text cast still uses the index

@@ -30,4 +30,9 @@ public sealed class ConversationTurn
 
     [MaxLength(4000)]
     public string? Sql { get; init; }
+
+    /// <summary>Set (with no SQL) when this turn ended in a question put back to the user: the next message is
+    /// either the reply or a new question, and the engine's model decides which.</summary>
+    [MaxLength(2000)]
+    public string? Asked { get; init; }
 }

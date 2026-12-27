@@ -273,10 +273,12 @@ function addBot() {
       question ? h("div", { class: "actions" }, h("button", { class: "ghost", type: "button", onclick: () => submit(question) }, "Try again")) : null),
     result(res, question) {
       if (res.clarificationNeeded) {
-        state.pending = question;               // the next message completes this question
+        // The next message is sent as it is, with this unanswered turn in the history: the model decides
+        // whether it answers the question or starts a new one.
+        state.pending = { question, asked: res.clarificationQuestion || "Could you add more detail?" };
         input.focus();
-        return set(h("div", { class: "note" }, res.clarificationQuestion || "Could you add more detail?",
-          h("small", {}, "Just type the missing detail and send it: I will combine it with your question.")));
+        return set(h("div", { class: "note" }, state.pending.asked,
+          h("small", {}, "Type the missing detail, or ask something else.")));
       }
       if (res.refusal)
         return set(h("div", { class: "note" }, res.refusal,
@@ -424,6 +426,7 @@ async function httpError(res) {
 
 async function ask(question, opts = {}) {
   if (opts.fresh) { state.history = []; state.pending = null; }
+  const pending = state.pending; state.pending = null;   // an open question back is offered to this one request only
   addUser(question);
   const bot = addBot();
   bot.status("Sending…");
@@ -433,7 +436,7 @@ async function ask(question, opts = {}) {
     const res = await fetch("/api/query/stream", {
       method: "POST", signal: ctrl.signal,
       headers: { "Content-Type": "application/json", Accept: "text/event-stream", "X-Api-Key": state.key },
-      body: JSON.stringify({ question, history: state.history }),
+      body: JSON.stringify({ question, history: pending ? [...state.history, { question: pending.question, asked: pending.asked }] : state.history }),
     });
     if (!res.ok) throw Object.assign(new Error(), await httpError(res));
     let finished = false;
@@ -462,8 +465,6 @@ function submit(text) {
   if (state.running || text.length < 3) return;
   if (!state.key) return askKey();
   input.value = ""; autosize();
-  // After "could you be more specific?", the reply belongs to the original question: join them.
-  if (state.pending) { if (!text.toLowerCase().startsWith(state.pending.toLowerCase())) text = `${state.pending.replace(/[\s.?!]+$/, "")}. ${text}`; state.pending = null; }
   ask(text);
 }
 

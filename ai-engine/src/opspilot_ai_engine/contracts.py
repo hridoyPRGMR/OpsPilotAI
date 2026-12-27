@@ -80,10 +80,15 @@ class IndexResult(ApiModel):
 
 
 class HistoryTurn(ApiModel):
-    """An earlier question in the same conversation and the SQL that answered it."""
+    """An earlier question in the same conversation and the SQL that answered it.
+
+    A turn with `asked` and no SQL is a question that was not answered: the engine asked the user something
+    back ("which status means cancelled?") and the next message may be the reply or a different question.
+    """
 
     question: str = Field(min_length=1, max_length=2000)
     sql: str | None = Field(default=None, max_length=4000)
+    asked: str | None = Field(default=None, max_length=2000)
 
 
 MAX_HISTORY_TURNS = 5

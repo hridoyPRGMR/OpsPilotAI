@@ -31,6 +31,8 @@ services:
         user=${QUERY_DB_USER:-${TARGET_DB_USER:?Set TARGET_DB_USER in .env}}
         password=${QUERY_DB_PASSWORD:-${TARGET_DB_PASSWORD:?Set TARGET_DB_PASSWORD in .env}}
         sslmode=${TARGET_DB_SSLMODE:-prefer}}
+      # The model is told today's date; this decides when the day changes.
+      TZ:                 "${TZ:-UTC}"
       DB_SCHEMA:          "${TARGET_DB_SCHEMA:-}"   # empty = the database's own default (public for PostgreSQL)
       # Local servers by default; point these at any hosted OpenAI-compatible API instead.
       LLM_BASE_URL:         "${LLM_BASE_URL:-http://host.docker.internal:8080/v1}"

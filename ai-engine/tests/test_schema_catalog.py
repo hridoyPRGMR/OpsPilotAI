@@ -173,6 +173,12 @@ def test_retriever_appends_bridges_after_the_similarity_results() -> None:
         names = [m.table_name for m in await retriever.retrieve("customers from India", 2)]
         assert names == ["customer", "country", "address", "city"]
         assert "Table: address" in (await retriever.retrieve("x", 2))[2].schema_text
+        # A carried-over table joins the results, and takes part in finding the bridges; one outside the
+        # caller's list does not.
+        carried = await retriever.retrieve("x", 2, bridges=0, include=["payment", "nope"])
+        assert [m.table_name for m in carried][2:] == ["payment"]
+        limited = await retriever.retrieve("x", 2, {"customer", "country"}, bridges=0, include=["payment"])
+        assert "payment" not in [m.table_name for m in limited]
         assert [m.table_name for m in await retriever.retrieve("x", 2, bridges=0)] == [
             "customer",
             "country",

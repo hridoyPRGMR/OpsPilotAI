@@ -184,14 +184,18 @@ class SchemaRetriever:
         top_k: int,
         tables: Collection[str] | None = None,
         bridges: int | None = None,
+        include: Collection[str] = (),
     ) -> list[SchemaMatch]:
         """The ``top_k`` most similar tables, plus up to ``bridges`` tables that connect them.
 
         ``bridges`` defaults to the retriever's setting; 0 gives the plain similarity ranking.
+        ``include`` names tables that are added even if the search missed them (still limited to ``tables``).
         """
         await self._ensure_index()
         vector = await self._embedder.embed_one(question)
         matches = await self._store.search(vector, top_k, tables)
+        if include and matches:
+            matches = await self._with_tables(matches, include, tables)
         extra = self._bridges if bridges is None else bridges
         if extra > 0 and len(matches) > 1:
             matches = await self._with_bridges(matches, tables, extra)
@@ -209,6 +213,19 @@ class SchemaRetriever:
             if await self._store.is_empty():
                 log.info("No schema index yet: building it now")
                 await self.rebuild_index()
+
+    async def _with_tables(
+        self, matches: list[SchemaMatch], include: Collection[str], tables: Collection[str] | None
+    ) -> list[SchemaMatch]:
+        documents = (await self._catalog.snapshot()).documents()
+        present = {m.table_name for m in matches}
+        floor = min(m.score for m in matches)
+        added = [
+            SchemaMatch(table_name=t, schema_text=documents[t], score=floor)
+            for t in include
+            if t in documents and t not in present and (tables is None or t in tables)
+        ]
+        return [*matches, *added]
 
     async def _with_bridges(
         self, matches: list[SchemaMatch], tables: Collection[str] | None, limit: int

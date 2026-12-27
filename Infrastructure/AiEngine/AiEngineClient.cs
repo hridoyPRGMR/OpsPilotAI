@@ -75,7 +75,7 @@ public sealed class AiEngineClient(HttpClient http, ILogger<AiEngineClient> logg
         string question, ClientProfile profile, IReadOnlyList<Features.Query.Dtos.ConversationTurn>? history = null,
         string? failedSql = null, string? failedError = null) =>
         new(question, AllowedTables: profile.AllowedTables, MaskPii: !profile.CanViewPii,
-            History: history?.Select(t => new EngineHistoryTurn(t.Question, t.Sql)).ToList(),
+            History: history?.Select(t => new EngineHistoryTurn(t.Question, t.Sql, t.Asked)).ToList(),
             FailedSql: failedSql, FailedError: failedError);
 
     public async Task<IReadOnlyList<EngineSchemaMatch>> RetrieveSchemaAsync(

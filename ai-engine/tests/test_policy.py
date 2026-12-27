@@ -259,3 +259,38 @@ def test_response_has_camel_case_masked_columns() -> None:
         FakeLlm([answer('SELECT "Id" FROM "Users"', tables=["Users"])]), ["Users"], FakeCatalog()
     )
     assert "maskedColumns" in post(c).json()
+
+
+# ── Follow-ups keep the earlier tables ────────────────────────────────────────
+
+
+def _follow_up(history: list[dict], question: str, visibility: SchemaVisibility | None = None) -> list[str]:
+    llm = FakeLlm([answer('SELECT "Id" FROM "Users"', tables=["Users"])])
+    c, retriever = client(llm, ["Users"], FakeCatalog(visibility))
+    assert post(c, question=question, history=history).status_code == 200
+    return retriever.last_include
+
+
+SALES = {"question": "sales of December", "sql": 'SELECT sum("Total") FROM "Bookings"'}
+
+
+def test_a_follow_up_keeps_the_tables_of_the_previous_sql() -> None:
+    assert _follow_up([SALES], "only the paid ones") == ["Bookings"]
+
+
+def test_the_last_answered_turn_counts_when_the_latest_one_is_a_question_back() -> None:
+    asked = {"question": "only the paid ones", "asked": "Which status means paid?"}
+    assert _follow_up([SALES, asked], "status 1") == ["Bookings"]
+
+
+def test_a_standalone_question_carries_no_tables() -> None:
+    assert _follow_up([SALES], "who signed up this year") == []
+
+
+def test_history_cannot_bring_in_a_table_the_caller_may_not_see() -> None:
+    visibility = SchemaVisibility.build(["Users"], [], SchemaNotes())
+    assert _follow_up([SALES], "only the paid ones", visibility) == []
+
+
+def test_history_sql_the_guard_refuses_adds_nothing() -> None:
+    assert _follow_up([{"question": "x y z w", "sql": 'DELETE FROM "Bookings"'}], "and for them?") == []

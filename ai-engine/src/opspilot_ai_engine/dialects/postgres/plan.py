@@ -9,6 +9,23 @@ from opspilot_ai_engine.analysis import BIG_TABLE_ROWS, Finding, HealthReport
 _NODE_SCANS = ("Seq Scan", "Index Scan", "Index Only Scan", "Bitmap Heap Scan")
 
 
+# A column inside a function or a date cast, as PostgreSQL prints it in a plan's filter. An ordinary index on the
+# column cannot serve such a condition, so suggesting one would send the user to build an index that changes nothing.
+_COLUMN = r'\(?"?([A-Za-z_]\w*)"?\)?(?:::text)?'
+_WRAPPED = re.compile(
+    rf"(?:EXTRACT\(\w+ FROM {_COLUMN}\)"
+    rf"|\b(?:date_trunc|date_part)\('[^']*'::text, {_COLUMN}\)"
+    rf"|\b(?:date|lower|upper|btrim|to_char)\({_COLUMN}(?:, '[^']*'::text)?\)"
+    r'|\("?([A-Za-z_]\w*)"?\)::date\b)'
+)
+
+
+def _split_filter(text: str | None) -> tuple[list[str], str]:
+    """(columns an ordinary index could serve, the first column wrapped in a function or "")."""
+    wrapped = [next(g for g in m.groups() if g) for m in _WRAPPED.finditer(text or "")]
+    return _filter_columns(_WRAPPED.sub("?", text or "")), wrapped[0] if wrapped else ""
+
+
 def _filter_columns(text: str | None) -> list[str]:
     if not text:
         return []
@@ -44,15 +61,30 @@ def analyze_plan(
                           "estimated_rows": est, "table_rows": total, "table": rel})
             if kind != "Seq Scan":
                 continue
-            columns = _filter_columns(node.get("Filter"))
+            columns, wrapped = _split_filter(node.get("Filter"))
             if node.get("Filter") and total >= BIG_TABLE_ROWS and est <= max(total * 0.1, 1):
+                reason = f"The filter {node['Filter']} cannot use an index, so all ~{total:,} rows are read every time."
+                if wrapped:
+                    reason += (
+                        f' It applies a function to "{wrapped}", so an ordinary index on that column does not help, '
+                        "even if one already exists."
+                    )
+                if columns:
+                    suggestion = create_index(rel, columns)
+                elif wrapped:
+                    suggestion = (
+                        f'Compare "{wrapped}" itself, without a function: for a year or month use a range '
+                        "(from its first day, to before the next one), then ask the question again."
+                    )
+                else:
+                    suggestion = "Index the columns this filter tests."
                 findings.append(
                     Finding(
                         "high" if total >= 100_000 else "medium",
                         rel,
                         f'"{rel}" is read in full to find about {est:,} rows',
-                        f"The filter {node['Filter']} cannot use an index, so all ~{total:,} rows are read every time.",
-                        create_index(rel, columns) if columns else "Index the columns this filter tests.",
+                        reason,
+                        suggestion,
                     )
                 )
             elif not node.get("Filter") and total >= 100_000:

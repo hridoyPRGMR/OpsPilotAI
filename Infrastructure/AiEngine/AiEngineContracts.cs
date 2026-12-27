@@ -13,7 +13,7 @@ public sealed record EngineQuestionRequest(
     string? FailedSql = null,
     string? FailedError = null);
 
-public sealed record EngineHistoryTurn(string Question, string? Sql);
+public sealed record EngineHistoryTurn(string Question, string? Sql, string? Asked = null);
 
 public sealed record EngineGenerateSqlResponse(
     string? Sql,

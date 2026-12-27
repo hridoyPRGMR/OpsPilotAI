@@ -1,6 +1,7 @@
 """The Dialect interface: what the engine takes from it, shown with a second, deliberately different dialect."""
 
 import asyncio
+from datetime import date
 
 import pytest
 from fastapi.testclient import TestClient
@@ -139,3 +140,11 @@ def test_an_unreachable_database_is_a_503_with_a_fixed_sentence() -> None:
         app.dependency_overrides.clear()
     assert res.status_code == 503
     assert res.json()["error"] == "The schema database is unavailable." and "10.1.2.3" not in res.text
+
+
+def test_the_prompt_tells_the_model_todays_date() -> None:
+    dialect = PostgresDialect("postgresql://x")
+    pinned = build_messages("Sales of December", [_match()], 100, dialect, today=date(2026, 12, 27))[0]["content"]
+    assert "Today is Sunday, 2026-12-27." in pinned
+    default = build_messages("Sales of December", [_match()], 100, dialect)[0]["content"]
+    assert date.today().isoformat() in default
